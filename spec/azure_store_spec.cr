@@ -940,6 +940,109 @@ describe ObjectStore::AzureObjectStore do
     empty_page.next_marker.should be_nil
   end
 
+  it "parses Azure XML with UTF-8 names, entities (&#x27;), arbitrary order, nested unknowns, RFC850 & non-UTC dates, and date cache transitions" do
+    xml = <<-XML
+      <?xml version="1.0" encoding="utf-8"?>
+      <EnumerationResults ServiceEndpoint="https://acct.blob.core.windows.net/" ContainerName="c">
+        <Blobs>
+          <Blob extra="1">
+            <Properties xml:space="default">
+              <Content-Length>9876543210</Content-Length>
+              <CustomNested><Etag>"must-ignore"</Etag><Content-Length>1</Content-Length></CustomNested>
+              <BlobType>BlockBlob</BlobType>
+              <Etag>"0xAAA1"</Etag>
+              <Last-Modified>Sun, 06 Nov 1994 08:49:37 GMT</Last-Modified>
+            </Properties>
+            <Name>pfx/café_日本語_🚀_don&#x27;t&amp;lt&lt;ok.parquet</Name>
+          </Blob>
+          <Blob>
+            <Name>pfx/same-ts-cache-hit.parquet</Name>
+            <Properties>
+              <Last-Modified>Sun, 06 Nov 1994 08:49:37 GMT</Last-Modified>
+              <Etag>"0xAAA2"</Etag>
+              <Content-Length>0</Content-Length>
+            </Properties>
+          </Blob>
+          <Blob>
+            <Name>pfx/rfc850-date.parquet</Name>
+            <Properties>
+              <Last-Modified>Sunday, 06-Nov-94 08:49:37 GMT</Last-Modified>
+              <Etag>"0xAAA3"</Etag>
+              <Content-Length>512</Content-Length>
+            </Properties>
+          </Blob>
+          <Blob>
+            <Name>pfx/non-utc-rfc3339.parquet</Name>
+            <Properties>
+              <Last-Modified>2026-12-19T08:30:00+02:00</Last-Modified>
+              <Etag>"0xAAA4"</Etag>
+              <Content-Length>1024</Content-Length>
+            </Properties>
+          </Blob>
+          <Blob>
+            <Name>pfx/utf8_alignment_é_ü_ñ_漢字.bin</Name>
+            <Properties>
+              <Last-Modified>Sat, 19 Dec 2026 06:00:00 GMT</Last-Modified>
+              <Etag>"0xAAA5"</Etag>
+              <Content-Length>4096</Content-Length>
+            </Properties>
+          </Blob>
+          <BlobPrefix><Name>pfx/dir_日本語/</Name></BlobPrefix>
+          <BlobPrefix><Name>pfx/dir&#x27;2/</Name></BlobPrefix>
+        </Blobs>
+        <NextMarker>marker-next-2</NextMarker>
+      </EnumerationResults>
+      XML
+
+    page = ObjectStore::AzureObjectStore.parse_list_xml(xml, strip_prefix: "pfx/")
+    page.next_marker.should eq("marker-next-2")
+    page.prefixes.should eq(["dir_日本語/", "dir'2/"])
+    page.objects.size.should eq(5)
+
+    # Blob 0: arbitrary order, attributes, nested unknown property ignored, UTF-8 + &#x27; + &amp; + &lt;
+    o0 = page.objects[0]
+    o0.path.should eq("café_日本語_🚀_don't&lt<ok.parquet")
+    o0.path.ascii_only?.should be_false
+    o0.path.size.should be < o0.path.bytesize
+    o0.size.should eq(9_876_543_210_i64)
+    o0.e_tag.should eq(%("0xAAA1"))
+    o0.last_modified.should eq(Time.utc(1994, 11, 6, 8, 49, 37))
+
+    # Blob 1: 1-slot raw-byte cache hit for identical 29-byte RFC 1123 date
+    o1 = page.objects[1]
+    o1.path.should eq("same-ts-cache-hit.parquet")
+    o1.path.ascii_only?.should be_true
+    o1.size.should eq(0_i64)
+    o1.e_tag.should eq(%("0xAAA2"))
+    o1.last_modified.should eq(Time.utc(1994, 11, 6, 8, 49, 37))
+
+    # Blob 2: RFC 850 date fallback
+    o2 = page.objects[2]
+    o2.path.should eq("rfc850-date.parquet")
+    o2.size.should eq(512_i64)
+    o2.last_modified.should eq(Time.utc(1994, 11, 6, 8, 49, 37))
+
+    # Blob 3: Non-UTC RFC 3339 date fallback (+02:00 -> UTC)
+    o3 = page.objects[3]
+    o3.path.should eq("non-utc-rfc3339.parquet")
+    o3.size.should eq(1024_i64)
+    o3.last_modified.not_nil!.to_utc.should eq(Time.utc(2026, 12, 19, 6, 30, 0))
+
+    # Blob 4: Multibyte UTF-8 without XML entities (hits SWAR non-ASCII detection path)
+    o4 = page.objects[4]
+    o4.path.should eq("utf8_alignment_é_ü_ñ_漢字.bin")
+    o4.path.ascii_only?.should be_false
+    o4.path.size.should eq("utf8_alignment_é_ü_ñ_漢字.bin".size)
+    o4.size.should eq(4096_i64)
+    o4.last_modified.should eq(Time.utc(2026, 12, 19, 6, 0, 0))
+
+    # Empty <Blobs></Blobs> and empty <NextMarker></NextMarker>
+    empty_open_close = ObjectStore::AzureObjectStore.parse_list_xml(%(<EnumerationResults><Blobs></Blobs><NextMarker></NextMarker></EnumerationResults>))
+    empty_open_close.objects.should be_empty
+    empty_open_close.prefixes.should be_empty
+    empty_open_close.next_marker.should be_nil
+  end
+
   it "matches OpenSSL::HMAC across short/long keys, whitespace folding, and stack-overflow fallback" do
     # Standard key + whitespace folding + multi-value x-ms header + mixed case
     raw_key = Base64.decode(TEST_ACCOUNT_KEY)
