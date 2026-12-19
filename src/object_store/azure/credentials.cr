@@ -20,16 +20,18 @@ module ObjectStore
     getter account_key : String
 
     @decoded_key : Bytes
+    @prepared_key : AzureSharedKey::PreparedKey
 
     def initialize(@account : String, @account_key : String)
       raise ArgumentError.new("SharedKeyAzureCredentialsProvider requires non-empty account") if @account.empty?
       raise ArgumentError.new("SharedKeyAzureCredentialsProvider requires non-empty account_key") if @account_key.empty?
       @decoded_key = Base64.decode(@account_key)
+      @prepared_key = AzureSharedKey::PreparedKey.new(@decoded_key, @account_key)
     end
 
     def apply_auth(request : HTTP::Request, account : String) : Nil
       effective_account = @account.empty? ? account : @account
-      AzureSharedKey.sign_with_decoded_key(request, effective_account, @decoded_key)
+      AzureSharedKey.sign_with_prepared_key(request, effective_account, @prepared_key)
     end
   end
 

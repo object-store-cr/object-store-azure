@@ -884,4 +884,124 @@ describe ObjectStore::AzureObjectStore do
     sts.should contain("x-ms-blob-type:BlockBlob\nx-ms-date:Sat, 19 Dec 2026 05:00:00 GMT\nx-ms-version:2023-11-03\n")
     sts.should end_with("/myacct/mycontainer/dir/file.bin\ncomp:list\nrestype:container")
   end
+
+  it "parses Azure XML list edge cases (entities, CDATA, comments, nested Metadata, BOM, self-closing tags)" do
+    xml = "\u{FEFF}" + <<-XML
+      <?xml version="1.0" encoding="utf-8"?>
+      <!-- leading comment -->
+      <EnumerationResults ServiceEndpoint="https://acct.blob.core.windows.net/" ContainerName="c">
+        <Blobs>
+          <Blob>
+            <Name>pfx/a&amp;b&lt;c&gt;&quot;d&quot;&apos;e&#x2F;f.parquet</Name>
+            <VersionId>  v-1  </VersionId>
+            <Metadata><Name>must-not-overwrite</Name></Metadata>
+            <Properties>
+              <Last-Modified>Thu, 29 Feb 2024 12:34:56 GMT</Last-Modified>
+              <Etag>&quot;0x8DC00001&quot;</Etag>
+              <Content-Length> 42000 </Content-Length>
+              <BlobType>BlockBlob</BlobType>
+            </Properties>
+          </Blob>
+          <Blob>
+            <Name><![CDATA[pfx/cdata&raw<name>.bin]]></Name>
+            <VersionId/>
+            <Properties>
+              <Last-Modified>2026-12-19T06:00:00Z</Last-Modified>
+              <Etag/>
+              <Content-Length>128</Content-Length>
+            </Properties>
+          </Blob>
+          <BlobPrefix><Name>pfx/sub&amp;dir/</Name></BlobPrefix>
+        </Blobs>
+        <NextMarker>tok&amp;1</NextMarker>
+      </EnumerationResults>
+      XML
+
+    page = ObjectStore::AzureObjectStore.parse_list_xml(xml, strip_prefix: "pfx/")
+    page.next_marker.should eq("tok&1")
+    page.prefixes.should eq(["sub&dir/"])
+    page.objects.size.should eq(2)
+
+    page.objects[0].path.should eq("a&b<c>\"d\"'e/f.parquet")
+    page.objects[0].size.should eq(42_000_i64)
+    page.objects[0].e_tag.should eq("\"0x8DC00001\"")
+    page.objects[0].version.should eq("v-1")
+    page.objects[0].last_modified.should eq(Time.utc(2024, 2, 29, 12, 34, 56))
+
+    page.objects[1].path.should eq("cdata&raw<name>.bin")
+    page.objects[1].size.should eq(128_i64)
+    page.objects[1].e_tag.should be_nil
+    page.objects[1].version.should be_nil
+    page.objects[1].last_modified.should eq(Time.utc(2026, 12, 19, 6, 0, 0))
+
+    empty_page = ObjectStore::AzureObjectStore.parse_list_xml(%(<EnumerationResults><Blobs/><NextMarker/></EnumerationResults>))
+    empty_page.objects.should be_empty
+    empty_page.prefixes.should be_empty
+    empty_page.next_marker.should be_nil
+  end
+
+  it "matches OpenSSL::HMAC across short/long keys, whitespace folding, and stack-overflow fallback" do
+    # Standard key + whitespace folding + multi-value x-ms header + mixed case
+    raw_key = Base64.decode(TEST_ACCOUNT_KEY)
+    headers = HTTP::Headers{
+      "X-Ms-Version"   => "2023-11-03",
+      "x-ms-date"      => "Sat, 19 Dec 2026 06:00:00 GMT",
+      "x-ms-meta-note" => "  hello   world\tfoo  ",
+      "Content-Length" => "512",
+      "Content-Type"   => "application/octet-stream",
+    }
+    headers.add("x-ms-meta-note", "bar  baz")
+    req = HTTP::Request.new("put", "/bench/part-00001.parquet", headers)
+    sig = ObjectStore::AzureSharedKey.sign_with_decoded_key(req, TEST_ACCOUNT, raw_key)
+    sts = ObjectStore::AzureSharedKey.build_string_to_sign(req, TEST_ACCOUNT)
+    expected = Base64.strict_encode(OpenSSL::HMAC.digest(:sha256, raw_key, sts))
+    sig.should eq(expected)
+    sts.should contain("x-ms-meta-note:hello world foo,bar baz\n")
+    req.headers["Authorization"].should eq("SharedKey #{TEST_ACCOUNT}:#{expected}")
+
+    # Long key (> 64 bytes, triggers RFC 2104 key hashing)
+    long_key = Bytes.new(96) { |i| ((i * 7) & 0xff).to_u8 }
+    long_key_b64 = Base64.strict_encode(long_key)
+    req_long = HTTP::Request.new("GET", "/c/blob.bin", HTTP::Headers{
+      "x-ms-date"    => "Sat, 19 Dec 2026 06:00:00 GMT",
+      "x-ms-version" => "2023-11-03",
+    })
+    sig_long = ObjectStore::AzureSharedKey.sign(req_long, TEST_ACCOUNT, long_key_b64)
+    sts_long = ObjectStore::AzureSharedKey.build_string_to_sign(req_long, TEST_ACCOUNT)
+    expected_long = Base64.strict_encode(OpenSSL::HMAC.digest(:sha256, long_key, sts_long))
+    sig_long.should eq(expected_long)
+
+    # Large path exceeding 1024-byte stack buffer (heap fallback path)
+    big_path = "/c/" + ("a" * 1200)
+    req_big = HTTP::Request.new("PUT", big_path, HTTP::Headers{
+      "Content-Length" => "10",
+    })
+    sig_big = ObjectStore::AzureSharedKey.sign_with_decoded_key(req_big, TEST_ACCOUNT, raw_key)
+    sts_big = ObjectStore::AzureSharedKey.build_string_to_sign(req_big, TEST_ACCOUNT)
+    expected_big = Base64.strict_encode(OpenSSL::HMAC.digest(:sha256, raw_key, sts_big))
+    sig_big.should eq(expected_big)
+    req_big.headers.has_key?("x-ms-date").should be_true
+    req_big.headers.has_key?("x-ms-version").should be_true
+
+    # Direct sign_blob_request matches sign_with_decoded_key identically
+    req_direct = HTTP::Request.new("PUT", "/bench/part-00007.parquet", HTTP::Headers{
+      "Content-Length" => "4103",
+      "Content-Type"   => "application/octet-stream",
+      "x-ms-blob-type" => "BlockBlob",
+      "x-ms-date"      => "Sat, 19 Dec 2026 06:00:00 GMT",
+      "x-ms-version"   => "2023-11-03",
+    })
+    sig_req = ObjectStore::AzureSharedKey.sign_with_decoded_key(req_direct, TEST_ACCOUNT, raw_key)
+    sig_direct = ObjectStore::AzureSharedKey.sign_blob_request(
+      raw_key,
+      TEST_ACCOUNT,
+      "PUT",
+      "/bench/part-00007.parquet",
+      "Sat, 19 Dec 2026 06:00:00 GMT",
+      content_length: 4103_i64,
+      content_type: "application/octet-stream",
+      blob_type: "BlockBlob",
+    )
+    sig_direct.should eq(sig_req)
+  end
 end

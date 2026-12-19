@@ -217,80 +217,531 @@ module ObjectStore
 
     # Parses an Azure Blob Storage XML `EnumerationResults` response into `ListPage`.
     def self.parse_list_xml(xml_body : String, strip_prefix : String = "") : ListPage
-      objects = [] of ObjectMeta
-      prefixes = [] of String
-      next_marker : String? = nil
+      scanner = ListXmlScanner.new(xml_body)
+      scanner.parse_list_page(strip_prefix: strip_prefix)
+    end
 
-      doc = XML.parse(xml_body)
-      root = doc.first_element_child
-      return ListPage.new(objects, prefixes, nil) unless root
+    # Fast, spec-compliant streaming UTF-8 XML scanner for Azure Blob Storage
+    # `EnumerationResults` payloads. Avoids libxml2 DOM allocation, tag string
+    # allocations, and intermediate string allocations for `Content-Length` and
+    # `Last-Modified`.
+    private struct ListXmlScanner
+      @ptr : UInt8*
+      @len : Int32
+      @pos : Int32
 
-      root.children.each do |child|
-        next unless child.element?
-        case child.name
-        when "NextMarker"
-          txt = child.content.strip
-          next_marker = txt unless txt.empty?
-        when "Blobs"
-          child.children.each do |entry|
-            next unless entry.element?
-            case entry.name
-            when "Blob"
-              name = ""
-              size = 0_i64
-              last_mod : Time? = nil
-              etag : String? = nil
-              version : String? = nil
+      def initialize(xml : String)
+        @ptr = xml.to_unsafe
+        @len = xml.bytesize
+        @pos = 0
+        # Skip optional UTF-8 BOM
+        if @len >= 3 && @ptr[0] == 0xEF_u8 && @ptr[1] == 0xBB_u8 && @ptr[2] == 0xBF_u8
+          @pos = 3
+        end
+      end
 
-              entry.children.each do |field|
-                next unless field.element?
-                case field.name
-                when "Name"
-                  name = field.content
-                when "VersionId"
-                  v = field.content.strip
-                  version = v unless v.empty?
-                when "Properties"
-                  field.children.each do |prop|
-                    next unless prop.element?
-                    case prop.name
-                    when "Content-Length"
-                      size = prop.content.strip.to_i64? || 0_i64
-                    when "Last-Modified"
-                      last_mod = parse_http_time_quietly(prop.content.strip)
-                    when "Etag"
-                      e = prop.content.strip
-                      etag = e unless e.empty?
-                    end
-                  end
-                end
-              end
+      def parse_list_page(strip_prefix : String) : ListPage
+        estimated_objects = @len >= 512 ? Math.min(@len // 220, 4096) : 8
+        objects = Array(ObjectMeta).new(estimated_objects)
+        prefixes = [] of String
+        next_marker : String? = nil
 
-              unless name.empty?
+        ptr = @ptr
+        len = @len
+        depth = 0
+        in_blobs = false
+        in_blob = false
+        in_properties = false
+        in_blob_prefix = false
+
+        blob_has_name = false
+        blob_name = ""
+        blob_size = 0_i64
+        blob_last_mod : Time? = nil
+        blob_etag : String? = nil
+        blob_version : String? = nil
+
+        while @pos < len
+          if ptr[@pos] != '<'.ord.to_u8
+            lt = find_byte('<'.ord.to_u8, @pos)
+            break if lt < 0
+            @pos = lt
+          end
+          @pos += 1
+          break if @pos >= len
+
+          b = ptr[@pos]
+          if b == '/'.ord.to_u8
+            # Closing tag </...>
+            p = @pos + 1
+            while p < len && ptr[p] != '>'.ord.to_u8
+              p += 1
+            end
+            break if p >= len
+            @pos = p + 1
+
+            if depth == 4 && in_properties
+              in_properties = false
+            elsif depth == 3 && in_blob
+              if blob_has_name
                 objects << ObjectMeta.new(
-                  path: strip_store_prefix(name, strip_prefix),
-                  size: size,
-                  last_modified: last_mod,
-                  e_tag: etag,
-                  version: version,
+                  path: blob_name,
+                  size: blob_size,
+                  last_modified: blob_last_mod,
+                  e_tag: blob_etag,
+                  version: blob_version,
                 )
               end
-            when "BlobPrefix"
-              entry.children.each do |field|
-                if field.element? && field.name == "Name"
-                  p = field.content
-                  prefixes << strip_store_prefix(p, strip_prefix) unless p.empty?
+              in_blob = false
+            elsif depth == 3 && in_blob_prefix
+              in_blob_prefix = false
+            elsif depth == 2 && in_blobs
+              in_blobs = false
+            end
+            depth -= 1 if depth > 0
+          elsif b == '?'.ord.to_u8
+            # Processing instruction <?...?>
+            @pos = skip_until_two('?'.ord.to_u8, '>'.ord.to_u8, @pos + 1)
+          elsif b == '!'.ord.to_u8
+            if @pos + 2 < len && ptr[@pos + 1] == '-'.ord.to_u8 && ptr[@pos + 2] == '-'.ord.to_u8
+              # Comment <!--...-->
+              @pos = skip_comment(@pos + 3)
+            elsif @pos + 7 < len && LibC.memcmp(ptr + @pos, "![CDATA[".to_unsafe, 8) == 0
+              @pos = skip_cdata(@pos + 8)
+            else
+              gt = find_byte('>'.ord.to_u8, @pos + 1)
+              break if gt < 0
+              @pos = gt + 1
+            end
+          else
+            # Opening tag <Name ...> or <Name/>
+            name_start = @pos
+            p = @pos
+            colon_pos = -1
+            while p < len
+              c = ptr[p]
+              break if c == '>'.ord.to_u8 || c == '/'.ord.to_u8 || c <= 0x20_u8
+              colon_pos = p if c == ':'.ord.to_u8
+              p += 1
+            end
+            if colon_pos >= 0
+              name_start = colon_pos + 1
+            end
+            name_len = p - name_start
+
+            # Advance past attributes to '>' and detect self-closing '/>'
+            self_closing = false
+            if p < len && ptr[p] == '>'.ord.to_u8
+              @pos = p + 1
+            elsif p + 1 < len && ptr[p] == '/'.ord.to_u8 && ptr[p + 1] == '>'.ord.to_u8
+              self_closing = true
+              @pos = p + 2
+            else
+              # Scan attributes respecting quoted values
+              in_quote = 0_u8
+              while p < len
+                c = ptr[p]
+                if in_quote != 0_u8
+                  in_quote = 0_u8 if c == in_quote
+                elsif c == '"'.ord.to_u8 || c == '\''.ord.to_u8
+                  in_quote = c
+                elsif c == '>'.ord.to_u8
+                  self_closing = (p > 0 && ptr[p - 1] == '/'.ord.to_u8)
+                  p += 1
+                  break
                 end
+                p += 1
               end
+              @pos = p
+            end
+
+            next if self_closing
+            depth += 1
+
+            if depth == 5 && in_properties
+              if name_len == 4 && ptr[name_start] == 'E'.ord.to_u8 && match_bytes?(name_start, "Etag")
+                val = read_leaf_string(strip_ws: true, close_name_len: 4)
+                blob_etag = val unless val.empty?
+                depth -= 1
+              elsif name_len == 13 && ptr[name_start] == 'L'.ord.to_u8 && match_bytes?(name_start, "Last-Modified")
+                blob_last_mod = read_leaf_http_time(close_name_len: 13)
+                depth -= 1
+              elsif name_len == 14 && ptr[name_start] == 'C'.ord.to_u8 && match_bytes?(name_start, "Content-Length")
+                blob_size = read_leaf_i64(close_name_len: 14)
+                depth -= 1
+              end
+            elsif depth == 4 && in_blob
+              if name_len == 4 && ptr[name_start] == 'N'.ord.to_u8 && match_bytes?(name_start, "Name")
+                blob_has_name, blob_name = read_leaf_path(strip_prefix, close_name_len: 4)
+                depth -= 1
+              elsif name_len == 10 && ptr[name_start] == 'P'.ord.to_u8 && match_bytes?(name_start, "Properties")
+                in_properties = true
+              elsif name_len == 9 && ptr[name_start] == 'V'.ord.to_u8 && match_bytes?(name_start, "VersionId")
+                val = read_leaf_string(strip_ws: true, close_name_len: 9)
+                blob_version = val unless val.empty?
+                depth -= 1
+              end
+            elsif depth == 3 && in_blobs
+              if name_len == 4 && ptr[name_start] == 'B'.ord.to_u8 && match_bytes?(name_start, "Blob")
+                in_blob = true
+                blob_has_name = false
+                blob_name = ""
+                blob_size = 0_i64
+                blob_last_mod = nil
+                blob_etag = nil
+                blob_version = nil
+              elsif name_len == 10 && ptr[name_start] == 'B'.ord.to_u8 && match_bytes?(name_start, "BlobPrefix")
+                in_blob_prefix = true
+              end
+            elsif depth == 4 && in_blob_prefix
+              if name_len == 4 && ptr[name_start] == 'N'.ord.to_u8 && match_bytes?(name_start, "Name")
+                has_p, p_val = read_leaf_path(strip_prefix, close_name_len: 4)
+                prefixes << p_val if has_p
+                depth -= 1
+              end
+            elsif depth == 2
+              if name_len == 5 && ptr[name_start] == 'B'.ord.to_u8 && match_bytes?(name_start, "Blobs")
+                in_blobs = true
+              elsif name_len == 10 && ptr[name_start] == 'N'.ord.to_u8 && match_bytes?(name_start, "NextMarker")
+                val = read_leaf_string(strip_ws: true, close_name_len: 10)
+                next_marker = val unless val.empty?
+                depth -= 1
+              end
+            end
+          end
+        end
+
+        ListPage.new(objects: objects, prefixes: prefixes, next_marker: next_marker)
+      end
+
+      @[AlwaysInline]
+      private def find_byte(target : UInt8, from : Int32) : Int32
+        rem = @len - from
+        return -1 if rem <= 0
+        found = LibC.memchr((@ptr + from).as(Void*), target.to_i32, rem.to_u64)
+        found.null? ? -1 : (found.as(UInt8*) - @ptr).to_i32
+      end
+
+      @[AlwaysInline]
+      private def match_bytes?(start : Int32, literal : String) : Bool
+        LibC.memcmp(@ptr + start, literal.to_unsafe, literal.bytesize) == 0
+      end
+
+      private def skip_until_two(b1 : UInt8, b2 : UInt8, from : Int32) : Int32
+        p = from
+        ptr = @ptr
+        len = @len
+        while p + 1 < len
+          if ptr[p] == b1 && ptr[p + 1] == b2
+            return p + 2
+          end
+          p += 1
+        end
+        len
+      end
+
+      private def skip_comment(from : Int32) : Int32
+        p = from
+        ptr = @ptr
+        len = @len
+        while p + 2 < len
+          if ptr[p] == '-'.ord.to_u8 && ptr[p + 1] == '-'.ord.to_u8 && ptr[p + 2] == '>'.ord.to_u8
+            return p + 3
+          end
+          p += 1
+        end
+        len
+      end
+
+      private def skip_cdata(from : Int32) : Int32
+        p = from
+        ptr = @ptr
+        len = @len
+        while p + 2 < len
+          if ptr[p] == ']'.ord.to_u8 && ptr[p + 1] == ']'.ord.to_u8 && ptr[p + 2] == '>'.ord.to_u8
+            return p + 3
+          end
+          p += 1
+        end
+        len
+      end
+
+      # Single-pass fast-path leaf text extraction. Scans to `<` while also
+      # tracking whether `&` appeared, avoiding separate `memchr` calls.
+      @[AlwaysInline]
+      private def try_fast_leaf_slice(close_name_len : Int32) : {Int32, Int32, Bool, Bool}
+        ptr = @ptr
+        len = @len
+        start = @pos
+        p = start
+        saw_amp = false
+        while p < len
+          c = ptr[p]
+          break if c == '<'.ord.to_u8
+          saw_amp = true if c == '&'.ord.to_u8
+          p += 1
+        end
+        if p + 1 < len && ptr[p + 1] == '/'.ord.to_u8
+          expected_gt = p + 2 + close_name_len
+          if expected_gt < len && ptr[expected_gt] == '>'.ord.to_u8
+            @pos = expected_gt + 1
+          else
+            q = p + 2
+            while q < len && ptr[q] != '>'.ord.to_u8
+              q += 1
+            end
+            @pos = q < len ? q + 1 : len
+          end
+          return {start, p - start, saw_amp, true}
+        end
+        {0, 0, false, false}
+      end
+
+      private def read_complex_leaf_text : String
+        ptr = @ptr
+        len = @len
+        nested = 0
+        String.build(64) do |io|
+          while @pos < len
+            lt = find_byte('<'.ord.to_u8, @pos)
+            if lt < 0
+              append_unescaped(io, ptr + @pos, len - @pos)
+              @pos = len
+              break
+            end
+            if lt > @pos
+              append_unescaped(io, ptr + @pos, lt - @pos)
+            end
+            @pos = lt + 1
+            break if @pos >= len
+            b = ptr[@pos]
+            if b == '/'.ord.to_u8
+              gt = find_byte('>'.ord.to_u8, @pos + 1)
+              @pos = gt >= 0 ? gt + 1 : len
+              if nested == 0
+                break
+              else
+                nested -= 1
+              end
+            elsif b == '!'.ord.to_u8
+              if @pos + 7 < len && LibC.memcmp(ptr + @pos, "![CDATA[".to_unsafe, 8) == 0
+                cstart = @pos + 8
+                cend = skip_cdata(cstart)
+                raw_len = cend >= cstart + 3 ? cend - cstart - 3 : 0
+                io.write(Slice.new(ptr + cstart, raw_len)) if raw_len > 0
+                @pos = cend
+              elsif @pos + 2 < len && ptr[@pos + 1] == '-'.ord.to_u8 && ptr[@pos + 2] == '-'.ord.to_u8
+                @pos = skip_comment(@pos + 3)
+              else
+                gt = find_byte('>'.ord.to_u8, @pos + 1)
+                @pos = gt >= 0 ? gt + 1 : len
+              end
+            elsif b == '?'.ord.to_u8
+              @pos = skip_until_two('?'.ord.to_u8, '>'.ord.to_u8, @pos + 1)
+            else
+              gt = find_byte('>'.ord.to_u8, @pos)
+              self_closing = gt > @pos && ptr[gt - 1] == '/'.ord.to_u8
+              @pos = gt >= 0 ? gt + 1 : len
+              nested += 1 unless self_closing
             end
           end
         end
       end
 
-      ListPage.new(objects: objects, prefixes: prefixes, next_marker: next_marker)
+      @[AlwaysInline]
+      private def trim_bounds(start : Int32, slen : Int32) : {Int32, Int32}
+        ptr = @ptr
+        s = start
+        e = start + slen
+        while s < e && ptr[s] <= 0x20_u8
+          s += 1
+        end
+        while e > s && ptr[e - 1] <= 0x20_u8
+          e -= 1
+        end
+        {s, e - s}
+      end
+
+      @[AlwaysInline]
+      private def read_leaf_path(strip_prefix : String, close_name_len : Int32) : {Bool, String}
+        start, slen, saw_amp, fast = try_fast_leaf_slice(close_name_len)
+        if fast
+          return {false, ""} if slen == 0
+          unless saw_amp
+            if !strip_prefix.empty?
+              plen = strip_prefix.bytesize
+              if slen >= plen && LibC.memcmp(@ptr + start, strip_prefix.to_unsafe, plen) == 0
+                start += plen
+                slen -= plen
+              end
+            end
+            return {true, slen == 0 ? "" : String.new(Slice.new(@ptr + start, slen))}
+          end
+          raw = unescape_xml_slice(@ptr + start, slen)
+          return {false, ""} if raw.empty?
+          return {true, AzureObjectStore.strip_store_prefix(raw, strip_prefix)}
+        end
+
+        raw = read_complex_leaf_text
+        return {false, ""} if raw.empty?
+        {true, AzureObjectStore.strip_store_prefix(raw, strip_prefix)}
+      end
+
+      @[AlwaysInline]
+      private def read_leaf_string(strip_ws : Bool, close_name_len : Int32) : String
+        start, slen, saw_amp, fast = try_fast_leaf_slice(close_name_len)
+        if fast
+          if strip_ws
+            start, slen = trim_bounds(start, slen)
+          end
+          return "" if slen == 0
+          unless saw_amp
+            return String.new(Slice.new(@ptr + start, slen))
+          end
+          raw = unescape_xml_slice(@ptr + start, slen)
+          return strip_ws ? raw.strip : raw
+        end
+
+        raw = read_complex_leaf_text
+        strip_ws ? raw.strip : raw
+      end
+
+      @[AlwaysInline]
+      private def read_leaf_i64(close_name_len : Int32) : Int64
+        start, slen, saw_amp, fast = try_fast_leaf_slice(close_name_len)
+        if fast
+          start, slen = trim_bounds(start, slen)
+          return 0_i64 if slen == 0
+          unless saw_amp
+            return parse_ascii_i64(@ptr + start, slen) || 0_i64
+          end
+          return unescape_xml_slice(@ptr + start, slen).strip.to_i64? || 0_i64
+        end
+        read_complex_leaf_text.strip.to_i64? || 0_i64
+      end
+
+      @[AlwaysInline]
+      private def read_leaf_http_time(close_name_len : Int32) : Time?
+        start, slen, saw_amp, fast = try_fast_leaf_slice(close_name_len)
+        if fast
+          start, slen = trim_bounds(start, slen)
+          return nil if slen == 0
+          unless saw_amp
+            return AzureObjectStore.parse_http_time_bytes(@ptr + start, slen)
+          end
+          return AzureObjectStore.parse_http_time_quietly(unescape_xml_slice(@ptr + start, slen).strip)
+        end
+        AzureObjectStore.parse_http_time_quietly(read_complex_leaf_text.strip)
+      end
+
+      @[AlwaysInline]
+      private def parse_ascii_i64(p : UInt8*, n : Int32) : Int64?
+        return nil if n <= 0
+        i = 0
+        neg = false
+        if p[0] == '-'.ord.to_u8
+          neg = true
+          i = 1
+          return nil if n == 1
+        end
+        val = 0_u64
+        while i < n
+          d = p[i] &- '0'.ord.to_u8
+          return nil if d > 9_u8
+          val = val &* 10_u64 &+ d.to_u64
+          i += 1
+        end
+        neg ? -val.to_i64! : val.to_i64!
+      end
+
+      private def unescape_xml_slice(p : UInt8*, n : Int32) : String
+        String.build(n) do |io|
+          append_unescaped(io, p, n)
+        end
+      end
+
+      private def append_unescaped(io : IO, p : UInt8*, n : Int32) : Nil
+        i = 0
+        while i < n
+          amp = LibC.memchr((p + i).as(Void*), '&'.ord, (n - i).to_u64)
+          if amp.null?
+            io.write(Slice.new(p + i, n - i))
+            break
+          end
+          amp_idx = (amp.as(UInt8*) - p).to_i32
+          if amp_idx > i
+            io.write(Slice.new(p + i, amp_idx - i))
+          end
+          semi = LibC.memchr((p + amp_idx + 1).as(Void*), ';'.ord, (n - amp_idx - 1).to_u64)
+          if semi.null?
+            io.write(Slice.new(p + amp_idx, n - amp_idx))
+            break
+          end
+          semi_idx = (semi.as(UInt8*) - p).to_i32
+          ent_ptr = p + amp_idx + 1
+          ent_len = semi_idx - amp_idx - 1
+          if ent_len == 3 && LibC.memcmp(ent_ptr, "amp".to_unsafe, 3) == 0
+            io.write_byte('&'.ord.to_u8)
+          elsif ent_len == 2 && LibC.memcmp(ent_ptr, "lt".to_unsafe, 2) == 0
+            io.write_byte('<'.ord.to_u8)
+          elsif ent_len == 2 && LibC.memcmp(ent_ptr, "gt".to_unsafe, 2) == 0
+            io.write_byte('>'.ord.to_u8)
+          elsif ent_len == 4 && LibC.memcmp(ent_ptr, "quot".to_unsafe, 4) == 0
+            io.write_byte('"'.ord.to_u8)
+          elsif ent_len == 4 && LibC.memcmp(ent_ptr, "apos".to_unsafe, 4) == 0
+            io.write_byte('\''.ord.to_u8)
+          elsif ent_len >= 2 && ent_ptr[0] == '#'.ord.to_u8
+            cp = parse_numeric_entity(ent_ptr + 1, ent_len - 1)
+            if cp >= 0 && cp <= 0x10FFFF
+              io << cp.unsafe_chr
+            else
+              io.write(Slice.new(p + amp_idx, semi_idx - amp_idx + 1))
+            end
+          else
+            io.write(Slice.new(p + amp_idx, semi_idx - amp_idx + 1))
+          end
+          i = semi_idx + 1
+        end
+      end
+
+      private def parse_numeric_entity(p : UInt8*, n : Int32) : Int32
+        return -1 if n <= 0
+        if p[0] == 'x'.ord.to_u8 || p[0] == 'X'.ord.to_u8
+          return -1 if n <= 1
+          val = 0
+          i = 1
+          while i < n
+            b = p[i]
+            d = if b >= '0'.ord.to_u8 && b <= '9'.ord.to_u8
+                  (b - '0'.ord.to_u8).to_i32
+                elsif b >= 'a'.ord.to_u8 && b <= 'f'.ord.to_u8
+                  (b - 'a'.ord.to_u8).to_i32 + 10
+                elsif b >= 'A'.ord.to_u8 && b <= 'F'.ord.to_u8
+                  (b - 'A'.ord.to_u8).to_i32 + 10
+                else
+                  return -1
+                end
+            val = (val << 4) | d
+            return -1 if val > 0x10FFFF
+            i += 1
+          end
+          val
+        else
+          val = 0
+          i = 0
+          while i < n
+            d = p[i] &- '0'.ord.to_u8
+            return -1 if d > 9_u8
+            val = val * 10 + d.to_i32
+            return -1 if val > 0x10FFFF
+            i += 1
+          end
+          val
+        end
+      end
     end
 
-    private def self.strip_store_prefix(key : String, prefix_with_slash : String) : String
+    protected def self.strip_store_prefix(key : String, prefix_with_slash : String) : String
       if !prefix_with_slash.empty? && key.starts_with?(prefix_with_slash)
         key[prefix_with_slash.size..]
       else
@@ -300,6 +751,85 @@ module ObjectStore
 
     protected def self.parse_http_time_quietly(str : String) : Time?
       return nil if str.empty?
+      parse_http_time_bytes(str.to_unsafe, str.bytesize)
+    end
+
+    # Fast inline RFC 1123 / IMF-fixdate parser (`Sat, 19 Dec 2026 06:00:00 GMT`).
+    # Falls back to `HTTP.parse_time` and `Time.parse_rfc3339` for non-standard dates.
+    protected def self.parse_http_time_bytes(ptr : UInt8*, len : Int32) : Time?
+      return nil if len == 0
+      # IMF-fixdate is always 29 bytes: "DDD, DD MMM YYYY HH:MM:SS GMT"
+      if len == 29 &&
+         ptr[3] == ','.ord.to_u8 && ptr[4] == ' '.ord.to_u8 &&
+         ptr[7] == ' '.ord.to_u8 && ptr[11] == ' '.ord.to_u8 &&
+         ptr[16] == ' '.ord.to_u8 && ptr[19] == ':'.ord.to_u8 &&
+         ptr[22] == ':'.ord.to_u8 && ptr[25] == ' '.ord.to_u8 &&
+         ptr[26] == 'G'.ord.to_u8 && ptr[27] == 'M'.ord.to_u8 && ptr[28] == 'T'.ord.to_u8
+        d0 = ptr[5] &- '0'.ord.to_u8
+        d1 = ptr[6] &- '0'.ord.to_u8
+        y0 = ptr[12] &- '0'.ord.to_u8
+        y1 = ptr[13] &- '0'.ord.to_u8
+        y2 = ptr[14] &- '0'.ord.to_u8
+        y3 = ptr[15] &- '0'.ord.to_u8
+        h0 = ptr[17] &- '0'.ord.to_u8
+        h1 = ptr[18] &- '0'.ord.to_u8
+        mi0 = ptr[20] &- '0'.ord.to_u8
+        mi1 = ptr[21] &- '0'.ord.to_u8
+        s0 = ptr[23] &- '0'.ord.to_u8
+        s1 = ptr[24] &- '0'.ord.to_u8
+
+        if d0 <= 9_u8 && d1 <= 9_u8 &&
+           y0 <= 9_u8 && y1 <= 9_u8 && y2 <= 9_u8 && y3 <= 9_u8 &&
+           h0 <= 9_u8 && h1 <= 9_u8 && mi0 <= 9_u8 && mi1 <= 9_u8 &&
+           s0 <= 9_u8 && s1 <= 9_u8
+          mon_key = (ptr[8].to_u32 << 16) | (ptr[9].to_u32 << 8) | ptr[10].to_u32
+          month = case mon_key
+                  when 0x4A616E_u32 then 1  # Jan
+                  when 0x466562_u32 then 2  # Feb
+                  when 0x4D6172_u32 then 3  # Mar
+                  when 0x417072_u32 then 4  # Apr
+                  when 0x4D6179_u32 then 5  # May
+                  when 0x4A756E_u32 then 6  # Jun
+                  when 0x4A756C_u32 then 7  # Jul
+                  when 0x417567_u32 then 8  # Aug
+                  when 0x536570_u32 then 9  # Sep
+                  when 0x4F6374_u32 then 10 # Oct
+                  when 0x4E6F76_u32 then 11 # Nov
+                  when 0x446563_u32 then 12 # Dec
+                  else                   0
+                  end
+
+          if month > 0
+            year = y0.to_i32 * 1000 + y1.to_i32 * 100 + y2.to_i32 * 10 + y3.to_i32
+            day = d0.to_i32 * 10 + d1.to_i32
+            hour = h0.to_i32 * 10 + h1.to_i32
+            minute = mi0.to_i32 * 10 + mi1.to_i32
+            second = s0.to_i32 * 10 + s1.to_i32
+
+            if year >= 1 && day >= 1 && hour <= 23 && minute <= 59 && second <= 59
+              max_day = case month
+                        when 4, 6, 9, 11 then 30
+                        when 2
+                          ((year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)) ? 29 : 28
+                        else
+                          31
+                        end
+              if day <= max_day
+                y = year - (month <= 2 ? 1 : 0)
+                era = y // 400
+                yoe = y - era * 400
+                doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) // 5 + day - 1
+                doe = yoe * 365 + yoe // 4 - yoe // 100 + doy
+                days_since_unix = era.to_i64 * 146097_i64 + doe.to_i64 - 719468_i64
+                secs = 62_135_596_800_i64 + days_since_unix * 86400_i64 + hour.to_i64 * 3600_i64 + minute.to_i64 * 60_i64 + second.to_i64
+                return Time.utc(seconds: secs, nanoseconds: 0)
+              end
+            end
+          end
+        end
+      end
+
+      str = String.new(Slice.new(ptr, len))
       HTTP.parse_time(str) || begin
         Time.parse_rfc3339(str)
       rescue Time::Format::Error
