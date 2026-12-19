@@ -1,0 +1,6 @@
+require "object-store"
+require "./object_store/azure/shared_key"
+require "./object_store/azure/credentials"
+require "./object_store/azure/connection_pool"
+require "./object_store/azure/multipart"
+require "./object_store/azure_store"

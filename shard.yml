@@ -1,0 +1,16 @@
+name: object-store-azure
+version: 0.1.0
+
+authors:
+  - Stephen Belanger
+
+description: |
+  Azure Blob Storage ObjectStore driver with SharedKey HMAC-SHA256, SAS, Managed Identity IMDS auth, Range reads, conditional CAS, and Block Blob Multipart Upload.
+
+crystal: '>= 1.22.0'
+license: MIT
+
+dependencies:
+  object-store:
+    github: querious-cr/object-store
+    branch: main
