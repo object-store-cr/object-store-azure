@@ -1,6 +1,7 @@
 require "base64"
 require "http/client"
 require "json"
+require "sync"
 require "uri"
 require "object-store"
 require "./shared_key"
@@ -127,7 +128,7 @@ module ObjectStore
     getter timeout : Time::Span
     getter refresh_count : Int64 = 0_i64
 
-    @mutex = Mutex.new
+    @lock = Sync::RWLock.new
     @cached : TokenSnapshot? = nil
 
     def initialize(
@@ -144,7 +145,13 @@ module ObjectStore
     end
 
     def token : TokenSnapshot
-      @mutex.synchronize do
+      @lock.read do
+        if cached = @cached
+          return cached unless cached.expired?(buffer: @refresh_buffer)
+        end
+      end
+
+      @lock.write do
         if cached = @cached
           return cached unless cached.expired?(buffer: @refresh_buffer)
         end
@@ -156,7 +163,7 @@ module ObjectStore
     end
 
     def invalidate : Nil
-      @mutex.synchronize { @cached = nil }
+      @lock.write { @cached = nil }
     end
 
     def apply_auth(request : HTTP::Request, account : String) : Nil

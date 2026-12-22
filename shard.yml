@@ -12,5 +12,5 @@ license: MIT
 
 dependencies:
   object-store:
-    github: querious-cr/object-store
+    github: object-store-cr/object-store
     branch: main

@@ -1,7 +1,9 @@
 require "base64"
 require "http/client"
 require "openssl"
+require "sync"
 require "uri"
+require "wait_group"
 require "xml"
 require "object-store"
 require "./azure/shared_key"
@@ -1565,34 +1567,30 @@ module ObjectStore
       worker_count = Math.min(DEFAULT_DELETE_CONCURRENCY, paths.size)
       next_idx = Atomic(Int32).new(0)
       cancelled = Atomic(Bool).new(false)
-      done = Channel(Exception?).new(worker_count)
+      error_mutex = Sync::Mutex.new
+      first_error : Exception? = nil
 
-      worker_count.times do
-        spawn do
-          err : Exception? = nil
-          begin
-            loop do
-              break if cancelled.get
-              idx = next_idx.add(1)
-              break if idx >= paths.size
-              delete(paths[idx])
+      WaitGroup.wait do |wg|
+        worker_count.times do
+          wg.spawn do
+            begin
+              loop do
+                break if cancelled.get
+                idx = next_idx.add(1)
+                break if idx >= paths.size
+                delete(paths[idx])
+              end
+            rescue ex
+              cancelled.set(true)
+              error_mutex.synchronize { first_error ||= ex }
             end
-          rescue ex
-            cancelled.set(true)
-            err = ex
-          ensure
-            done.send(err)
           end
         end
       end
 
-      first_error : Exception? = nil
-      worker_count.times do
-        if err = done.receive
-          first_error ||= err
-        end
+      if err = first_error
+        raise err
       end
-      raise first_error if first_error
       paths.size
     end
 

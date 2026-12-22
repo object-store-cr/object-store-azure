@@ -1,4 +1,6 @@
 require "base64"
+require "sync"
+require "wait_group"
 require "object-store"
 
 module ObjectStore
@@ -29,8 +31,9 @@ module ObjectStore
     @buf_pos : Int32 = 0
     @block_ids : Array({Int32, String})
     @next_seq : Int32 = 1
-    @mutex = Mutex.new
+    @mutex = Sync::Mutex.new
     @slots : Channel(Nil)? = nil
+    @in_flight = WaitGroup.new
     @cancelled = Atomic(Bool).new(false)
     @first_error : Exception? = nil
 
@@ -198,6 +201,7 @@ module ObjectStore
           slots.send(nil)
           raise err
         end
+        @in_flight.add(1)
         begin
           spawn do
             begin
@@ -213,9 +217,11 @@ module ObjectStore
               @mutex.synchronize { @first_error ||= ex }
             ensure
               slots.send(nil)
+              @in_flight.done
             end
           end
         rescue ex
+          @in_flight.done
           slots.send(nil)
           raise ex
         end
@@ -229,10 +235,7 @@ module ObjectStore
     end
 
     private def wait_all_in_flight : Nil
-      if slots = @slots
-        @concurrency.times { slots.receive }
-        @concurrency.times { slots.send(nil) }
-      end
+      @in_flight.wait
     end
 
     private def fetch_first_error : Exception?
