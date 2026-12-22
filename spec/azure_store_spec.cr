@@ -2,6 +2,7 @@ require "./spec_helper"
 require "base64"
 require "http/server"
 require "openssl/hmac"
+require "sync"
 require "xml"
 
 private TEST_ACCOUNT     = "queriouslake"
@@ -22,20 +23,28 @@ private class MockAzureServer
   property list_page_size : Int32 = 1000
   property fail_next_statuses : Array(Int32) = [] of Int32
   property conflict_on_create_collision : Bool = false
+  property async_copy_polls_before_done : Int32 = 0
+  property async_copy_final_status : String = "success"
+  property unauthorized_on_auth_failure : Bool = false
+  property expected_bearer : String? = nil
   getter request_count : Int32 = 0
   getter staged_blocks_count : Int32 = 0
+  getter recorded_block_ids : Array(String) = [] of String
   getter last_auth_header : String? = nil
   getter last_x_ms_version : String? = nil
+  getter last_copy_source : String? = nil
+  getter last_raw_query : String? = nil
+  getter copy_head_polls : Int32 = 0
 
   @server : HTTP::Server
-  @mutex = Mutex.new
+  @mutex = Sync::Mutex.new
   @blobs = Hash(String, MockAzureBlob).new
   @staged_blocks = Hash(String, Hash(String, Bytes)).new
+  @pending_copies = Hash(String, Int32).new
   @next_ver : Int64 = 1_i64
   @verify_shared_key_account : String?
   @verify_shared_key_raw : Bytes?
   @expected_sas_sig : String?
-  @expected_bearer : String?
 
   def initialize(
     verify_shared_key_account : String? = nil,
@@ -71,10 +80,11 @@ private class MockAzureServer
       @request_count += 1
       @last_auth_header = req.headers["Authorization"]?
       @last_x_ms_version = req.headers["x-ms-version"]?
+      @last_raw_query = req.query
 
       unless verify_auth(req)
         req.body.try(&.skip_to_end)
-        resp.status_code = 403
+        resp.status_code = @unauthorized_on_auth_failure ? 401 : 403
         resp.print("<Error><Code>AuthenticationFailed</Code></Error>")
         return
       end
@@ -214,6 +224,7 @@ private class MockAzureServer
       body.copy_to(copy)
       blocks[block_id] = copy
       @staged_blocks_count += 1
+      @recorded_block_ids << block_id
     end
     resp.status_code = 201
   end
@@ -267,6 +278,7 @@ private class MockAzureServer
     src_key = "#{URI.decode(trimmed[0, slash])}/#{URI.decode(trimmed[(slash + 1)..])}"
 
     @mutex.synchronize do
+      @last_copy_source = copy_src
       src = @blobs[src_key]?
       unless src
         resp.status_code = 404
@@ -282,7 +294,12 @@ private class MockAzureServer
       src.data.copy_to(copy)
       @blobs[dst_key] = MockAzureBlob.new(copy, "\"0x8D#{@next_ver}\"", "v-#{@next_ver}", Time.utc)
       resp.status_code = 202
-      resp.headers["x-ms-copy-status"] = "success"
+      if @async_copy_polls_before_done > 0
+        @pending_copies[dst_key] = @async_copy_polls_before_done
+        resp.headers["x-ms-copy-status"] = "pending"
+      else
+        resp.headers["x-ms-copy-status"] = "success"
+      end
     end
   end
 
@@ -335,7 +352,21 @@ private class MockAzureServer
   end
 
   private def handle_head(resp : HTTP::Server::Response, key : String) : Nil
-    blob = @mutex.synchronize { @blobs[key]? }
+    blob, copy_status = @mutex.synchronize do
+      b = @blobs[key]?
+      st : String? = nil
+      if remaining = @pending_copies[key]?
+        @copy_head_polls += 1
+        if remaining > 1
+          @pending_copies[key] = remaining - 1
+          st = "pending"
+        else
+          @pending_copies.delete(key)
+          st = @async_copy_final_status
+        end
+      end
+      {b, st}
+    end
     unless blob
       resp.status_code = 404
       return
@@ -345,6 +376,9 @@ private class MockAzureServer
     resp.headers["ETag"] = blob.etag
     resp.headers["Last-Modified"] = Time::Format::HTTP_DATE.format(blob.last_modified.to_utc)
     resp.headers["x-ms-version-id"] = blob.version_id
+    if st = copy_status
+      resp.headers["x-ms-copy-status"] = st
+    end
   end
 
   private def handle_delete(resp : HTTP::Server::Response, key : String) : Nil
@@ -1106,5 +1140,205 @@ describe ObjectStore::AzureObjectStore do
       blob_type: "BlockBlob",
     )
     sig_direct.should eq(sig_req)
+  end
+
+  it "generates unique per-upload block IDs and supports single-concurrency multipart and put_opts spillover" do
+    server = MockAzureServer.new
+    store = ObjectStore::AzureObjectStore.new(
+      account: TEST_ACCOUNT,
+      container: "uniq-blk",
+      credentials_provider: ObjectStore::AnonymousAzureCredentialsProvider.new,
+      endpoint: server.endpoint,
+      multipart_threshold: 32_i64,
+      multipart_block_size: 16_i64,
+      multipart_concurrency: 1,
+    )
+
+    begin
+      payload1 = Bytes.new(40, 0x41_u8)
+      payload2 = Bytes.new(40, 0x42_u8)
+
+      # Two uploads to the same blob path must use distinct block IDs
+      meta1 = store.put_opts("shared.bin", payload1, ObjectStore::PutMode::Create)
+      meta1.size.should eq(40_i64)
+      meta1.e_tag.should_not be_nil
+      first_ids = server.recorded_block_ids.dup
+      first_ids.size.should eq(3)
+
+      meta2 = store.put_opts("shared.bin", payload2, ObjectStore::PutMode.update(meta1.e_tag.not_nil!))
+      meta2.size.should eq(40_i64)
+      meta2.e_tag.should_not eq(meta1.e_tag)
+      second_ids = server.recorded_block_ids[first_ids.size..]
+      second_ids.size.should eq(3)
+
+      (first_ids & second_ids).should be_empty
+      store.get("shared.bin").should eq(payload2)
+    ensure
+      store.close
+      server.close
+    end
+  end
+
+  it "polls async Copy Blob until x-ms-copy-status is success and raises on failed" do
+    server = MockAzureServer.new
+    server.async_copy_polls_before_done = 2
+    store = ObjectStore::AzureObjectStore.new(
+      account: TEST_ACCOUNT,
+      container: "async-copy",
+      credentials_provider: ObjectStore::AnonymousAzureCredentialsProvider.new,
+      endpoint: server.endpoint,
+      base_backoff_ms: 10,
+    )
+
+    begin
+      store.put("src.txt", "async-payload".to_slice)
+      store.rename("src.txt", "dst.txt")
+      server.copy_head_polls.should eq(2)
+      store.exists?("src.txt").should be_false
+      String.new(store.get("dst.txt")).should eq("async-payload")
+
+      server.async_copy_polls_before_done = 1
+      server.async_copy_final_status = "failed"
+      expect_raises(ObjectStore::Error, /failed/) do
+        store.copy("dst.txt", "bad.txt")
+      end
+    ensure
+      store.close
+      server.close
+    end
+  end
+
+  it "encodes spaces as %20 in list query params, decodes from_uri paths, and preserves + in SharedKey" do
+    server = MockAzureServer.new(
+      verify_shared_key_account: TEST_ACCOUNT,
+      verify_shared_key_base64: TEST_ACCOUNT_KEY,
+    )
+    store = ObjectStore::AzureObjectStore.from_uri(
+      "az://space-c/my%20prefix/",
+      account: TEST_ACCOUNT,
+      account_key: TEST_ACCOUNT_KEY,
+      endpoint: server.endpoint,
+    )
+
+    begin
+      store.prefix.should eq("my prefix")
+      store.put("sub dir/a+b.txt", "ok".to_slice)
+      store.list("sub dir/").should eq(["sub dir/a+b.txt"])
+      raw_q = server.last_raw_query.not_nil!
+      raw_q.should contain("prefix=my%20prefix%2Fsub%20dir%2F")
+      raw_q.should_not contain("+")
+
+      # SharedKey canonicalization must not turn literal '+' into space
+      req = HTTP::Request.new("GET", "/space-c?comp=list&prefix=a+b%20c&restype=container", HTTP::Headers{
+        "x-ms-date"    => "Sat, 19 Dec 2026 05:00:00 GMT",
+        "x-ms-version" => "2023-11-03",
+      })
+      sts = ObjectStore::AzureSharedKey.build_string_to_sign(req, TEST_ACCOUNT)
+      sts.should end_with("/#{TEST_ACCOUNT}/space-c\ncomp:list\nprefix:a+b c\nrestype:container")
+    ensure
+      store.close
+      server.close
+    end
+  end
+
+  it "appends SAS token to x-ms-copy-source and strips leading ?& from SAS tokens" do
+    server = MockAzureServer.new(expected_sas_sig: "copySig456")
+    sas_provider = ObjectStore::SasAzureCredentialsProvider.new("?&sv=2023-11-03&sig=copySig456")
+    sas_provider.sas_token.should eq("sv=2023-11-03&sig=copySig456")
+
+    store = ObjectStore::AzureObjectStore.new(
+      account: TEST_ACCOUNT,
+      container: "sas-copy",
+      credentials_provider: sas_provider,
+      endpoint: server.endpoint,
+    )
+
+    begin
+      store.put("a.txt", "sas-copy-data".to_slice)
+      store.copy("a.txt", "b.txt")
+      server.last_copy_source.not_nil!.should end_with("/sas-copy/a.txt?sv=2023-11-03&sig=copySig456")
+      String.new(store.get("b.txt")).should eq("sas-copy-data")
+    ensure
+      store.close
+      server.close
+    end
+  end
+
+  it "reuses keep-alive connections across 404 NotFoundError responses" do
+    server = MockAzureServer.new
+    store = ObjectStore::AzureObjectStore.new(
+      account: TEST_ACCOUNT,
+      container: "ka-404",
+      credentials_provider: ObjectStore::AnonymousAzureCredentialsProvider.new,
+      endpoint: server.endpoint,
+    )
+
+    begin
+      store.put("seed.txt", "seed".to_slice)
+      created_after_seed = store.connection_pool.created_count
+      created_after_seed.should eq(1_i64)
+
+      3.times do
+        expect_raises(ObjectStore::NotFoundError) { store.get("missing.txt") }
+        expect_raises(ObjectStore::NotFoundError) { store.head("missing.txt") }
+      end
+
+      String.new(store.get("seed.txt")).should eq("seed")
+      store.connection_pool.created_count.should eq(created_after_seed)
+    ensure
+      store.close
+      server.close
+    end
+  end
+
+  it "invalidates credentials and retries once on HTTP 401" do
+    imds_calls = Atomic(Int32).new(0)
+    imds_server = HTTP::Server.new do |ctx|
+      n = imds_calls.add(1) + 1
+      exp = (Time.utc + 1.hour).to_unix
+      ctx.response.status_code = 200
+      ctx.response.content_type = "application/json"
+      ctx.response.print(%({"access_token":"tok-#{n}","expires_on":"#{exp}"}))
+    end
+    imds_addr = imds_server.bind_tcp("127.0.0.1", 0)
+    spawn { imds_server.listen }
+
+    blob_server = MockAzureServer.new(expected_bearer: "tok-2")
+    blob_server.unauthorized_on_auth_failure = true
+
+    mi_provider = ObjectStore::ManagedIdentityAzureCredentialsProvider.new(
+      endpoint: "http://127.0.0.1:#{imds_addr.port}",
+    )
+    store = ObjectStore::AzureObjectStore.new(
+      account: TEST_ACCOUNT,
+      container: "auth-401",
+      credentials_provider: mi_provider,
+      endpoint: blob_server.endpoint,
+    )
+
+    begin
+      # First request uses tok-1 -> 401 -> invalidates -> fetches tok-2 -> succeeds
+      store.put("ok.txt", "refreshed".to_slice)
+      String.new(store.get("ok.txt")).should eq("refreshed")
+      mi_provider.refresh_count.should eq(2_i64)
+    ensure
+      store.close
+      blob_server.close
+      imds_server.close rescue nil
+    end
+  end
+
+  it "raises IO::Error when checking out from a closed AzureConnectionPool and rejects XML surrogates" do
+    pool = ObjectStore::AzureConnectionPool.new(host: "127.0.0.1", port: 80)
+    pool.close
+    expect_raises(IO::Error, /closed/) do
+      pool.checkout
+    end
+
+    # ListXmlScanner must not emit invalid UTF-16 surrogates from numeric entities
+    xml = %(<EnumerationResults><Blobs><Blob><Name>a&#xD800;b.txt</Name><Properties><Content-Length>1</Content-Length></Properties></Blob></Blobs></EnumerationResults>)
+    page = ObjectStore::AzureObjectStore.parse_list_xml(xml)
+    page.objects.size.should eq(1)
+    page.objects[0].path.should eq("a&#xD800;b.txt")
   end
 end

@@ -4,7 +4,6 @@ require "openssl"
 require "sync"
 require "uri"
 require "wait_group"
-require "xml"
 require "object-store"
 require "./azure/shared_key"
 require "./azure/credentials"
@@ -33,6 +32,7 @@ module ObjectStore
     DEFAULT_CONNECT_TIMEOUT        = 10.seconds
     DEFAULT_READ_TIMEOUT           = 60.seconds
     DEFAULT_WRITE_TIMEOUT          = 60.seconds
+    DEFAULT_IDLE_TIMEOUT           = 55.seconds
     DEFAULT_MAX_POOL_SIZE          =         32
     DEFAULT_MAX_ACTIVE_CONNECTIONS =         64
     DEFAULT_MAX_RETRIES            =          4
@@ -42,9 +42,9 @@ module ObjectStore
     DEFAULT_MULTIPART_BLOCK_SIZE   = 8_i64 * 1024 * 1024  # 8 MiB
     DEFAULT_MULTIPART_CONCURRENCY  =  4
     DEFAULT_DELETE_CONCURRENCY     = 16
+    DEFAULT_COPY_POLL_TIMEOUT      = 5.minutes
 
-    RETRIABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
-    HEX_DIGITS             = "0123456789ABCDEF"
+    HEX_DIGITS = "0123456789ABCDEF"
 
     private UNRESERVED_OR_SLASH_TABLE = begin
       tbl = StaticArray(UInt8, 256).new(0_u8)
@@ -91,6 +91,7 @@ module ObjectStore
     @base_uri : URI
     @host_header : String
     @base_path : String
+    @container_resource : String
     @prefix_with_slash : String
 
     # Parses `az://container[/prefix]` or
@@ -152,7 +153,7 @@ module ObjectStore
         raise ArgumentError.new("AzureObjectStore.from_uri requires an Azure storage account (in URI, account:, or AZURE_STORAGE_ACCOUNT)")
       end
 
-      prefix = parsed.path.strip('/')
+      prefix = URI.decode(parsed.path).strip('/')
       new(
         account: resolved_account,
         container: resolved_container,
@@ -998,7 +999,7 @@ module ObjectStore
             io.write_byte('\''.ord.to_u8)
           elsif ent_len >= 2 && ent_ptr[0] == '#'.ord.to_u8
             cp = parse_numeric_entity(ent_ptr + 1, ent_len - 1)
-            if cp >= 0 && cp <= 0x10FFFF
+            if cp >= 0 && cp <= 0x10FFFF && !(cp >= 0xD800 && cp <= 0xDFFF)
               io << cp.unsafe_chr
             else
               io.write(Slice.new(p + amp_idx, semi_idx - amp_idx + 1))
@@ -1189,7 +1190,7 @@ module ObjectStore
       raise ArgumentError.new("container must not be empty") if @container.empty?
       raise ArgumentError.new("max_retries must be non-negative") if @max_retries < 0
       raise ArgumentError.new("multipart_threshold must be positive") if @multipart_threshold <= 0_i64
-      raise ArgumentError.new("multipart_block_size must be positive") if @multipart_block_size <= 0_i64
+      raise ArgumentError.new("multipart_block_size must be positive and <= #{Int32::MAX}") if @multipart_block_size <= 0_i64 || @multipart_block_size > Int32::MAX.to_i64
       raise ArgumentError.new("multipart_concurrency must be positive") if @multipart_concurrency <= 0
 
       @prefix = prefix.strip('/')
@@ -1213,6 +1214,7 @@ module ObjectStore
       host = parsed.host || raise Error.new("Invalid Azure endpoint URI: #{resolved_endpoint.inspect}")
       @base_uri = URI.new(scheme: scheme, host: host, port: parsed.port)
       @base_path = parsed.path.rstrip('/')
+      @container_resource = "#{@base_path}/#{URI.encode_path_segment(@container)}"
       @endpoint = "#{@base_uri}#{@base_path}"
       @use_tls = @base_uri.scheme == "https"
 
@@ -1243,6 +1245,7 @@ module ObjectStore
         write_timeout: write_timeout,
         max_pool_size: max_pool_size,
         max_active_connections: max_active_connections,
+        idle_timeout: DEFAULT_IDLE_TIMEOUT,
       )
     end
 
@@ -1464,15 +1467,24 @@ module ObjectStore
     end
 
     def put_opts(path : String, data : Bytes, mode : PutMode = PutMode::Overwrite) : ObjectMeta
+      if_none_match : String? = nil
+      if_match : String? = nil
+
       case mode.kind
       when .overwrite?
-        put_single_blob_meta(path, data)
+        # No conditional headers
       when .create?
-        put_single_blob_meta(path, data, if_none_match: "*")
+        if_none_match = "*"
       when .update?
-        put_single_blob_meta(path, data, if_match: mode.e_tag.not_nil!)
+        if_match = mode.e_tag.not_nil!
       else
         raise ArgumentError.new("Unsupported PutMode: #{mode.kind}")
+      end
+
+      if data.size.to_i64 >= @multipart_threshold && data.size > 0
+        put_via_block_blob(path, data, if_none_match: if_none_match, if_match: if_match)
+      else
+        put_single_blob_meta(path, data, if_none_match: if_none_match, if_match: if_match)
       end
     end
 
@@ -1486,13 +1498,21 @@ module ObjectStore
       marker : String? = nil
 
       loop do
-        params = URI::Params.new
-        params["restype"] = "container"
-        params["comp"] = "list"
-        params["prefix"] = full_prefix unless full_prefix.empty?
-        params["maxresults"] = max_results.to_s if max_results
-        params["marker"] = marker if marker
-        resource = "#{container_resource}?#{params}"
+        query = String.build do |io|
+          io << "restype=container&comp=list"
+          unless full_prefix.empty?
+            io << "&prefix="
+            URI.encode_www_form(full_prefix, io, space_to_plus: false)
+          end
+          if mr = max_results
+            io << "&maxresults=" << mr
+          end
+          if m = marker
+            io << "&marker="
+            URI.encode_www_form(m, io, space_to_plus: false)
+          end
+        end
+        resource = "#{@container_resource}?#{query}"
 
         xml_body = execute_signed("GET", resource) do |resp|
           body = read_body_string(resp)
@@ -1518,13 +1538,19 @@ module ObjectStore
       marker : String? = nil
 
       loop do
-        params = URI::Params.new
-        params["restype"] = "container"
-        params["comp"] = "list"
-        params["prefix"] = full_prefix unless full_prefix.empty?
-        params["delimiter"] = "/"
-        params["marker"] = marker if marker
-        resource = "#{container_resource}?#{params}"
+        query = String.build do |io|
+          io << "restype=container&comp=list"
+          unless full_prefix.empty?
+            io << "&prefix="
+            URI.encode_www_form(full_prefix, io, space_to_plus: false)
+          end
+          io << "&delimiter=%2F"
+          if m = marker
+            io << "&marker="
+            URI.encode_www_form(m, io, space_to_plus: false)
+          end
+        end
+        resource = "#{@container_resource}?#{query}"
 
         xml_body = execute_signed("GET", resource) do |resp|
           body = read_body_string(resp)
@@ -1669,10 +1695,8 @@ module ObjectStore
     end
 
     protected def stage_block(path : String, block_id : String, data : Bytes) : Nil
-      params = URI::Params.new
-      params["comp"] = "block"
-      params["blockid"] = block_id
-      resource = "#{blob_resource(path)}?#{params}"
+      encoded_id = URI.encode_www_form(block_id, space_to_plus: false)
+      resource = "#{blob_resource(path)}?comp=block&blockid=#{encoded_id}"
 
       execute_signed("PUT", resource, body: data) do |resp|
         unless resp.success?
@@ -1690,10 +1714,9 @@ module ObjectStore
       content_type : String = "application/octet-stream",
       if_none_match : String? = nil,
       if_match : String? = nil,
-    ) : Nil
-      params = URI::Params.new
-      params["comp"] = "blocklist"
-      resource = "#{blob_resource(path)}?#{params}"
+      size : Int64 = 0_i64,
+    ) : ObjectMeta
+      resource = "#{blob_resource(path)}?comp=blocklist"
 
       xml_payload = build_block_list_xml(block_ids).to_slice
       headers = HTTP::Headers.new
@@ -1707,12 +1730,25 @@ module ObjectStore
           body = read_body_string(resp)
           raise PreconditionFailedError.new("AzureObjectStore PutBlockList #{path.inspect} precondition failed (#{resp.status_code}): #{body}")
         end
+        if if_match && resp.status_code == 404
+          body = read_body_string(resp)
+          raise PreconditionFailedError.new("AzureObjectStore PutBlockList #{path.inspect} precondition failed (404): #{body}")
+        end
         unless resp.success?
           body = read_body_string(resp)
           raise Error.new("AzureObjectStore PutBlockList #{path.inspect} failed (#{resp.status_code}): #{body}")
         end
         drain_response_body_quietly(resp)
-        nil
+        etag = resp.headers["ETag"]?
+        last_mod = resp.headers["Last-Modified"]?.try { |lm| AzureObjectStore.parse_http_time_quietly(lm) }
+        version = resp.headers["x-ms-version-id"]?
+        ObjectMeta.new(
+          path: path.lstrip('/'),
+          size: size,
+          last_modified: last_mod,
+          e_tag: etag,
+          version: version,
+        )
       end
     end
 
@@ -1721,7 +1757,7 @@ module ObjectStore
       data : Bytes,
       if_none_match : String? = nil,
       if_match : String? = nil,
-    ) : Nil
+    ) : ObjectMeta
       upload = AzureBlockBlobUpload.new(
         store: self,
         path: path,
@@ -1733,6 +1769,7 @@ module ObjectStore
       begin
         upload.put_part(data)
         upload.complete
+        upload.committed_meta.not_nil!
       rescue ex
         upload.abort unless upload.closed?
         raise ex
@@ -1742,11 +1779,14 @@ module ObjectStore
     private def copy_blob(from : String, to : String, if_none_match : String?) : Nil
       resource = blob_resource(to)
       source_url = "#{@base_uri}#{blob_resource(from)}"
+      if sas = @credentials_provider.as?(SasAzureCredentialsProvider)
+        source_url = "#{source_url}?#{sas.sas_token}"
+      end
       headers = HTTP::Headers.new
       headers["x-ms-copy-source"] = source_url
       headers["If-None-Match"] = if_none_match if if_none_match
 
-      execute_signed("PUT", resource, headers: headers, body: Bytes.empty) do |resp|
+      copy_status = execute_signed("PUT", resource, headers: headers, body: Bytes.empty) do |resp|
         if if_none_match && (resp.status_code == 412 || resp.status_code == 409)
           body = read_body_string(resp)
           raise PreconditionFailedError.new("AzureObjectStore copy #{from.inspect} -> #{to.inspect} precondition failed (#{resp.status_code}): #{body}")
@@ -1760,7 +1800,40 @@ module ObjectStore
           raise Error.new("AzureObjectStore copy #{from.inspect} -> #{to.inspect} failed (#{resp.status_code}): #{body}")
         end
         drain_response_body_quietly(resp)
-        nil
+        status = resp.headers["x-ms-copy-status"]?.try(&.downcase)
+        if status == "failed" || status == "aborted"
+          desc = resp.headers["x-ms-copy-status-description"]?
+          raise Error.new("AzureObjectStore copy #{from.inspect} -> #{to.inspect} #{status}#{desc ? ": #{desc}" : ""}")
+        end
+        status
+      end
+
+      return unless copy_status == "pending"
+
+      deadline = Time.instant + DEFAULT_COPY_POLL_TIMEOUT
+      poll_interval = Math.min(Math.max(@base_backoff_ms, 10), 50).milliseconds
+
+      loop do
+        if Time.instant >= deadline
+          raise Error.new("AzureObjectStore copy #{from.inspect} -> #{to.inspect} timed out while pending")
+        end
+
+        sleep(poll_interval)
+        poll_interval = Math.min(poll_interval * 2, 1.second)
+
+        status = execute_signed("HEAD", resource) do |resp|
+          unless resp.success?
+            raise Error.new("AzureObjectStore copy status poll #{to.inspect} failed (#{resp.status_code})")
+          end
+          st = resp.headers["x-ms-copy-status"]?.try(&.downcase)
+          if st == "failed" || st == "aborted"
+            desc = resp.headers["x-ms-copy-status-description"]?
+            raise Error.new("AzureObjectStore copy #{from.inspect} -> #{to.inspect} #{st}#{desc ? ": #{desc}" : ""}")
+          end
+          st
+        end
+
+        break if status == "success" || status.nil?
       end
     end
 
@@ -1801,12 +1874,12 @@ module ObjectStore
     end
 
     private def container_resource : String
-      "#{@base_path}/#{URI.encode_path_segment(@container)}"
+      @container_resource
     end
 
     private def blob_resource(path : String) : String
       encoded = AzureObjectStore.encode_blob_path(full_key(path))
-      "#{container_resource}/#{encoded}"
+      "#{@container_resource}/#{encoded}"
     end
 
     private def build_block_list_xml(block_ids : Array(String)) : String
@@ -1822,14 +1895,15 @@ module ObjectStore
     private def execute_signed(
       method : String,
       resource : String,
-      headers : HTTP::Headers = HTTP::Headers.new,
+      headers : HTTP::Headers? = nil,
       body : Bytes? = nil,
       &block : HTTP::Client::Response -> T
     ) : T forall T
       attempt = 0
+      retried_auth = false
 
       loop do
-        req_headers = headers.dup
+        req_headers = headers ? headers.dup : HTTP::Headers.new
         req_headers["Host"] = @host_header
         req_body = if b = body
                      req_headers["Content-Length"] = b.size.to_s
@@ -1841,44 +1915,38 @@ module ObjectStore
         request = HTTP::Request.new(method, resource, req_headers, req_body)
         @credentials_provider.apply_auth(request, @account)
 
-        client = @connection_pool.checkout
-        reusable = false
         retry_after : Time::Span? = nil
         should_retry = false
-        handled_client = false
-        user_error : Exception? = nil
+        should_retry_auth = false
+        user_error : ObjectStore::Error? = nil
 
         begin
-          result = client.exec(request) do |resp|
-            begin
-              if attempt < @max_retries && retriable_status?(resp.status_code)
-                retry_after = parse_retry_after(resp.headers["Retry-After"]?)
-                drained = drain_response_body_quietly(resp)
-                should_retry = true
-                reusable = resp.keep_alive? && drained && resp.status_code < 500
-                nil
-              else
-                val = yield resp
-                drained = drain_response_body_quietly(resp)
-                reusable = resp.keep_alive? && drained
-                val
-              end
-            rescue ex : Exception
-              user_error = ex
-              reusable = false
+          result = HttpTransport.exec_pooled(@connection_pool, request) do |resp|
+            if resp.status_code == 401 && !retried_auth
+              should_retry_auth = true
               nil
+            elsif attempt < @max_retries && retryable_status?(resp.status_code)
+              retry_after = parse_retry_after(resp.headers["Retry-After"]?)
+              should_retry = true
+              nil
+            else
+              begin
+                yield resp
+              rescue ex : ObjectStore::Error
+                user_error = ex
+                nil
+              end
             end
-          end
-
-          handled_client = true
-          if reusable && user_error.nil?
-            @connection_pool.checkin(client)
-          else
-            @connection_pool.discard(client)
           end
 
           if err = user_error
             raise err
+          end
+
+          if should_retry_auth
+            retried_auth = true
+            @credentials_provider.invalidate
+            next
           end
 
           if should_retry
@@ -1889,72 +1957,45 @@ module ObjectStore
 
           return result.as(T)
         rescue ex : IO::Error | IO::TimeoutError | Socket::Error | OpenSSL::SSL::Error
-          unless handled_client
-            handled_client = true
-            @connection_pool.discard(client)
-          end
+          raise ex if @connection_pool.closed?
           if attempt < @max_retries
             sleep_backoff(attempt, nil)
             attempt += 1
             next
           end
           raise ex
-        ensure
-          unless handled_client
-            @connection_pool.discard(client)
-          end
         end
       end
     end
 
     private def read_body_string(resp : HTTP::Client::Response) : String
-      if io = resp.body_io?
-        io.gets_to_end
-      else
-        ""
-      end
+      HttpTransport.read_body_string(resp)
     end
 
     private def read_body_bytes(resp : HTTP::Client::Response) : Bytes
-      if io = resp.body_io?
-        io.getb_to_end
-      else
-        Bytes.empty
-      end
+      HttpTransport.read_body_bytes(resp)
     end
 
     private def drain_response_body_quietly(resp : HTTP::Client::Response) : Bool
-      if io = resp.body_io?
-        io.skip_to_end
-      end
-      true
-    rescue
-      false
+      HttpTransport.drain_body_quietly(resp)
     end
 
-    private def retriable_status?(status_code : Int32) : Bool
-      RETRIABLE_STATUS_CODES.includes?(status_code)
+    private def retryable_status?(status_code : Int32) : Bool
+      HttpTransport.retryable_status?(status_code)
     end
 
     private def parse_retry_after(header : String?) : Time::Span?
-      return nil unless header
-      if secs = header.strip.to_i64?
-        secs > 0 ? secs.seconds : nil
-      else
-        nil
-      end
+      HttpTransport.parse_retry_after(header, max_backoff_ms: DEFAULT_MAX_BACKOFF_MS)
     end
 
     private def sleep_backoff(attempt : Int32, retry_after : Time::Span?) : Nil
-      if ra = retry_after
-        sleep(ra)
-        return
-      end
-      return if @base_backoff_ms <= 0
-      exp_ms = @base_backoff_ms.to_i64 * (1_i64 << Math.min(attempt, 10))
-      capped_ms = Math.min(exp_ms, DEFAULT_MAX_BACKOFF_MS)
-      jittered_ms = (capped_ms * 0.5 + Random.rand * capped_ms * 0.5).to_i64
-      sleep(jittered_ms.milliseconds) if jittered_ms > 0
+      return if retry_after.nil? && @base_backoff_ms <= 0
+      HttpTransport.sleep_backoff(
+        attempt,
+        base_backoff_ms: @base_backoff_ms.to_i64,
+        max_backoff_ms: DEFAULT_MAX_BACKOFF_MS,
+        retry_after: retry_after,
+      )
     end
   end
 

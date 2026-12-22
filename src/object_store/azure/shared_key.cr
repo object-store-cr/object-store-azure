@@ -879,13 +879,21 @@ module ObjectStore
       if q = query
         unless q.empty?
           grouped = Hash(String, Array(String)).new
-          URI::Params.parse(q).each do |k, v|
-            lk = k.downcase
-            list = grouped[lk]?
-            if list
-              list << v
+          q.split('&') do |pair|
+            next if pair.empty?
+            if eq_idx = pair.index('=')
+              raw_k = pair[0, eq_idx]
+              raw_v = pair[(eq_idx + 1)..]
             else
-              grouped[lk] = [v]
+              raw_k = pair
+              raw_v = ""
+            end
+            lk = URI.decode(raw_k).downcase
+            val = URI.decode(raw_v)
+            if list = grouped[lk]?
+              list << val
+            else
+              grouped[lk] = [val]
             end
           end
 

@@ -10,6 +10,9 @@ module ObjectStore
   # Interface for pluggable Azure Blob Storage credential providers.
   module AzureCredentialsProvider
     abstract def apply_auth(request : HTTP::Request, account : String) : Nil
+
+    def invalidate : Nil
+    end
   end
 
   # SharedKey HMAC-SHA256 credential provider using an Azure Storage account name
@@ -44,7 +47,7 @@ module ObjectStore
     getter sas_token : String
 
     def initialize(sas_token : String)
-      @sas_token = sas_token.lstrip('?')
+      @sas_token = sas_token.lstrip("?&")
       raise ArgumentError.new("SasAzureCredentialsProvider requires non-empty sas_token") if @sas_token.empty?
     end
 
@@ -101,6 +104,8 @@ module ObjectStore
     DEFAULT_ENDPOINT    = "http://169.254.169.254"
     DEFAULT_RESOURCE    = "https://storage.azure.com/"
     DEFAULT_API_VERSION = "2018-02-01"
+    IMDS_MAX_RETRIES    = 3
+    IMDS_BASE_BACKOFF   = 50.milliseconds
 
     struct TokenSnapshot
       getter access_token : String
@@ -126,10 +131,16 @@ module ObjectStore
     getter msi_res_id : String?
     getter refresh_buffer : Time::Span
     getter timeout : Time::Span
-    getter refresh_count : Int64 = 0_i64
 
     @lock = Sync::RWLock.new
+    @refresh_mutex = Sync::Mutex.new
+    @refreshing = Atomic(Bool).new(false)
+    @refresh_count = Atomic(Int64).new(0_i64)
     @cached : TokenSnapshot? = nil
+
+    def refresh_count : Int64
+      @refresh_count.get
+    end
 
     def initialize(
       @endpoint : String = DEFAULT_ENDPOINT,
@@ -145,19 +156,49 @@ module ObjectStore
     end
 
     def token : TokenSnapshot
-      @lock.read do
-        if cached = @cached
-          return cached unless cached.expired?(buffer: @refresh_buffer)
+      cached = @lock.read { @cached }
+      if cached && !cached.expired?(buffer: @refresh_buffer)
+        return cached
+      end
+
+      # If the cached token is still valid (within proactive refresh window),
+      # allow only one fiber to refresh while concurrent readers keep using it.
+      if cached && !cached.expired?(buffer: Time::Span.zero)
+        if @refreshing.swap(true)
+          return cached
+        end
+        begin
+          @refresh_mutex.synchronize do
+            current = @lock.read { @cached }
+            if current && !current.expired?(buffer: @refresh_buffer)
+              return current
+            end
+            begin
+              fresh = fetch_token
+              @lock.write { @cached = fresh }
+              @refresh_count.add(1_i64)
+              return fresh
+            rescue ex
+              # Fall back to still-valid cached token on transient refresh errors
+              fallback = @lock.read { @cached } || cached
+              return fallback unless fallback.expired?(buffer: Time::Span.zero)
+              raise ex
+            end
+          end
+        ensure
+          @refreshing.set(false)
         end
       end
 
-      @lock.write do
-        if cached = @cached
-          return cached unless cached.expired?(buffer: @refresh_buffer)
+      # Token is missing or hard-expired: serialize refresh without holding @lock across network I/O
+      @refresh_mutex.synchronize do
+        current = @lock.read { @cached }
+        if current && !current.expired?(buffer: @refresh_buffer)
+          return current
         end
         fresh = fetch_token
-        @cached = fresh
-        @refresh_count += 1_i64
+        @lock.write { @cached = fresh }
+        @refresh_count.add(1_i64)
         fresh
       end
     end
@@ -175,7 +216,6 @@ module ObjectStore
     end
 
     private def fetch_token : TokenSnapshot
-      now = Time.utc
       uri = URI.parse(@endpoint)
       host = uri.host || raise Error.new("Invalid Azure IMDS endpoint: #{@endpoint.inspect}")
       port = uri.port
@@ -190,41 +230,61 @@ module ObjectStore
       params["msi_res_id"] = @msi_res_id.not_nil! if @msi_res_id
 
       req_path = "#{base_path}/metadata/identity/oauth2/token?#{params}"
+      headers = HTTP::Headers{
+        "Metadata" => "true",
+        "Accept"   => "application/json",
+      }
 
-      client = HTTP::Client.new(host, port: port, tls: tls)
-      client.connect_timeout = @timeout
-      client.read_timeout = @timeout
-      client.write_timeout = @timeout
-      begin
-        headers = HTTP::Headers{
-          "Metadata" => "true",
-          "Accept"   => "application/json",
-        }
-        resp = client.get(req_path, headers: headers)
-        unless resp.success?
-          raise Error.new("Azure IMDS Managed Identity token request failed (#{resp.status_code}): #{resp.body}")
+      attempt = 0
+      loop do
+        now = Time.utc
+        client = HTTP::Client.new(host, port: port, tls: tls)
+        client.connect_timeout = @timeout
+        client.read_timeout = @timeout
+        client.write_timeout = @timeout
+        begin
+          resp = client.get(req_path, headers: headers)
+          unless resp.success?
+            if attempt < IMDS_MAX_RETRIES && imds_retriable_status?(resp.status_code)
+              sleep(IMDS_BASE_BACKOFF * (1 << attempt))
+              attempt += 1
+              next
+            end
+            raise Error.new("Azure IMDS Managed Identity token request failed (#{resp.status_code}): #{resp.body}")
+          end
+
+          parsed = JSON.parse(resp.body)
+          tok = parsed["access_token"]?.try(&.as_s)
+          if tok.nil? || tok.empty?
+            raise Error.new("Azure IMDS response missing access_token")
+          end
+
+          expires_at = if exp_on = parsed["expires_on"]?
+                         unix_val = exp_on.as_i64? || exp_on.as_s?.try(&.to_i64?)
+                         unix_val ? Time.unix(unix_val) : nil
+                       elsif exp_in = parsed["expires_in"]?
+                         secs = exp_in.as_i64? || exp_in.as_s?.try(&.to_i64?)
+                         secs ? (now + secs.seconds) : nil
+                       else
+                         nil
+                       end
+
+          return TokenSnapshot.new(access_token: tok, expires_at: expires_at)
+        rescue ex : IO::Error | IO::TimeoutError | Socket::Error
+          if attempt < IMDS_MAX_RETRIES
+            sleep(IMDS_BASE_BACKOFF * (1 << attempt))
+            attempt += 1
+            next
+          end
+          raise ex
+        ensure
+          client.close rescue nil
         end
-
-        parsed = JSON.parse(resp.body)
-        tok = parsed["access_token"]?.try(&.as_s)
-        if tok.nil? || tok.empty?
-          raise Error.new("Azure IMDS response missing access_token")
-        end
-
-        expires_at = if exp_on = parsed["expires_on"]?
-                       unix_val = exp_on.as_i64? || exp_on.as_s?.try(&.to_i64?)
-                       unix_val ? Time.unix(unix_val) : nil
-                     elsif exp_in = parsed["expires_in"]?
-                       secs = exp_in.as_i64? || exp_in.as_s?.try(&.to_i64?)
-                       secs ? (now + secs.seconds) : nil
-                     else
-                       nil
-                     end
-
-        TokenSnapshot.new(access_token: tok, expires_at: expires_at)
-      ensure
-        client.close rescue nil
       end
+    end
+
+    private def imds_retriable_status?(code : Int32) : Bool
+      code == 404 || code == 410 || code == 429 || (code >= 500 && code <= 599)
     end
   end
 

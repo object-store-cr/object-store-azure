@@ -1,4 +1,5 @@
 require "base64"
+require "random/secure"
 require "sync"
 require "wait_group"
 require "object-store"
@@ -15,13 +16,15 @@ module ObjectStore
     include MultipartUpload
 
     DEFAULT_BLOCK_SIZE = 8 * 1024 * 1024 # 8 MiB
+    MAX_BLOCKS         = 50_000
 
     getter store : AzureObjectStore
     getter path : String
     getter block_size : Int32
     getter content_type : String
     getter concurrency : Int32
-    getter blocks_staged : Int32 = 0
+    getter upload_id : String
+    getter committed_meta : ObjectMeta? = nil
     getter? closed : Bool = false
     getter? aborted : Bool = false
 
@@ -31,11 +34,17 @@ module ObjectStore
     @buf_pos : Int32 = 0
     @block_ids : Array({Int32, String})
     @next_seq : Int32 = 1
+    @blocks_staged = Atomic(Int32).new(0)
+    @bytes_staged = Atomic(Int64).new(0_i64)
     @mutex = Sync::Mutex.new
     @slots : Channel(Nil)? = nil
     @in_flight = WaitGroup.new
     @cancelled = Atomic(Bool).new(false)
     @first_error : Exception? = nil
+
+    def blocks_staged : Int32
+      @blocks_staged.get
+    end
 
     def initialize(
       @store : AzureObjectStore,
@@ -48,6 +57,7 @@ module ObjectStore
     )
       raise ArgumentError.new("block_size must be positive, got #{@block_size}") if @block_size <= 0
       raise ArgumentError.new("concurrency must be positive, got #{@concurrency}") if @concurrency <= 0
+      @upload_id = Random::Secure.hex(12)
       @buffer = IO::Memory.new
       @block_ids = Array({Int32, String}).new
       if @concurrency > 1
@@ -91,9 +101,13 @@ module ObjectStore
       end
 
       while remaining >= @block_size
-        block_copy = Bytes.new(@block_size)
-        data[offset, @block_size].copy_to(block_copy)
-        stage_block_bytes(block_copy)
+        if @slots
+          block_copy = Bytes.new(@block_size)
+          data[offset, @block_size].copy_to(block_copy)
+          stage_block_bytes(block_copy)
+        else
+          stage_block_bytes(data[offset, @block_size])
+        end
         offset += @block_size
         remaining -= @block_size
       end
@@ -121,7 +135,7 @@ module ObjectStore
 
         ordered_ids = @mutex.synchronize { @block_ids.sort_by(&.[0]).map(&.[1]) }
         if ordered_ids.empty?
-          @store.put_single_blob(
+          @committed_meta = @store.put_single_blob_meta(
             @path,
             Bytes.empty,
             content_type: @content_type,
@@ -129,12 +143,13 @@ module ObjectStore
             if_match: @if_match,
           )
         else
-          @store.commit_block_list(
+          @committed_meta = @store.commit_block_list(
             @path,
             ordered_ids,
             content_type: @content_type,
             if_none_match: @if_none_match,
             if_match: @if_match,
+            size: @bytes_staged.get,
           )
         end
         reset_buffer
@@ -178,11 +193,18 @@ module ObjectStore
     end
 
     private def flush_buffered_block(len : Int32) : Nil
-      block_copy = Bytes.new(len)
-      @buffer.to_slice[@buf_pos, len].copy_to(block_copy)
-      @buf_pos += len
-      reset_buffer if @buf_pos >= @buffer.size
-      stage_block_bytes(block_copy)
+      if @slots
+        block_copy = Bytes.new(len)
+        @buffer.to_slice[@buf_pos, len].copy_to(block_copy)
+        @buf_pos += len
+        reset_buffer if @buf_pos >= @buffer.size
+        stage_block_bytes(block_copy)
+      else
+        slice = @buffer.to_slice[@buf_pos, len]
+        stage_block_bytes(slice)
+        @buf_pos += len
+        reset_buffer if @buf_pos >= @buffer.size
+      end
     end
 
     private def stage_block_bytes(block_copy : Bytes) : Nil
@@ -191,9 +213,13 @@ module ObjectStore
       end
 
       seq = @next_seq
+      if seq > MAX_BLOCKS
+        raise Error.new("AzureBlockBlobUpload for #{@path.inspect} exceeded maximum of #{MAX_BLOCKS} blocks")
+      end
       @next_seq += 1
-      # Fixed-length Base64 block ID (Azure requires uniform length across a blob)
-      block_id = Base64.strict_encode(sprintf("blk-%012d", seq))
+      # Fixed-length, per-upload unique Base64 block ID (Azure requires uniform length across a blob)
+      block_id = Base64.strict_encode(sprintf("%s-%012d", @upload_id, seq))
+      block_len = block_copy.size.to_i64
 
       if slots = @slots
         slots.receive
@@ -209,8 +235,9 @@ module ObjectStore
                 @store.stage_block(@path, block_id, block_copy)
                 @mutex.synchronize do
                   @block_ids << {seq, block_id}
-                  @blocks_staged += 1
                 end
+                @blocks_staged.add(1)
+                @bytes_staged.add(block_len)
               end
             rescue ex
               @cancelled.set(true)
@@ -229,8 +256,9 @@ module ObjectStore
         @store.stage_block(@path, block_id, block_copy)
         @mutex.synchronize do
           @block_ids << {seq, block_id}
-          @blocks_staged += 1
         end
+        @blocks_staged.add(1)
+        @bytes_staged.add(block_len)
       end
     end
 
