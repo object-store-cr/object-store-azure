@@ -7,25 +7,61 @@ require "object-store"
 module ObjectStore
   # Streaming Azure Block Blob upload implementing `ObjectStore::MultipartUpload`.
   #
-  # Stages fixed-size blocks via `PUT /{container}/{blob}?comp=block&blockid=<base64>`
-  # (with optional concurrent staging) and commits them atomically via
-  # `PUT /{container}/{blob}?comp=blocklist` with `<BlockList><Latest>...</Latest></BlockList>`.
-  # On `abort` or error, cancels in-flight staging and skips commit so the target
-  # blob is never modified.
+  # Buffers incoming bytes from `#put_part` into fixed-size `#block_size`
+  # chunks, stages each block via `PUT /{container}/{blob}?comp=block&blockid=<base64>`
+  # (with up to `#concurrency` concurrent fibers), and commits them atomically
+  # on `#complete` via `PUT /{container}/{blob}?comp=blocklist` with a
+  # `<BlockList><Latest>...</Latest></BlockList>` XML payload.
+  #
+  # On `#abort` or error, cancels in-flight staging and skips commit so the
+  # target blob is never created or modified (Azure automatically garbage
+  # collects uncommitted staged blocks).
+  #
+  # ```
+  # upload = store.put_multipart("exports/large.parquet")
+  # begin
+  #   upload.put_part(chunk_a)
+  #   upload.put_part(chunk_b)
+  #   upload.complete
+  # rescue ex
+  #   upload.abort
+  #   raise ex
+  # end
+  # ```
   class AzureBlockBlobUpload
     include MultipartUpload
 
+    # Default size of each staged Azure block (`8 MiB`).
     DEFAULT_BLOCK_SIZE = 8 * 1024 * 1024 # 8 MiB
-    MAX_BLOCKS         = 50_000
 
+    # Maximum number of blocks permitted in a single Azure Block Blob (`50,000`).
+    MAX_BLOCKS = 50_000
+
+    # Target `AzureObjectStore` executing the underlying REST requests.
     getter store : AzureObjectStore
+
+    # Destination blob path relative to `store.prefix`.
     getter path : String
+
+    # Size in bytes of each staged block (final block may be smaller).
     getter block_size : Int32
+
+    # Content-Type recorded on the committed blob (`x-ms-blob-content-type`).
     getter content_type : String
+
+    # Maximum number of concurrent `Put Block` staging fibers.
     getter concurrency : Int32
+
+    # Unique per-upload hex identifier embedded into uniform-length Base64 block IDs.
     getter upload_id : String
+
+    # Metadata returned by Azure after `#complete` commits the blob, or `nil` before completion.
     getter committed_meta : ObjectMeta? = nil
+
+    # Returns `true` after `#complete` or `#abort` has finalized this upload.
     getter? closed : Bool = false
+
+    # Returns `true` if `#abort` was called (directly or after an error).
     getter? aborted : Bool = false
 
     @if_none_match : String?
@@ -42,10 +78,18 @@ module ObjectStore
     @cancelled = Atomic(Bool).new(false)
     @first_error : Exception? = nil
 
+    # Number of blocks that have finished staging via `Put Block`.
     def blocks_staged : Int32
       @blocks_staged.get
     end
 
+    # Creates a new Block Blob multipart upload targeting `path` on `store`.
+    #
+    # Optional `if_none_match` / `if_match` headers are enforced atomically when
+    # committing the block list on `#complete` (raising
+    # `ObjectStore::PreconditionFailedError` if the precondition fails).
+    #
+    # Raises `ArgumentError` if `block_size <= 0` or `concurrency <= 0`.
     def initialize(
       @store : AzureObjectStore,
       @path : String,
@@ -67,6 +111,11 @@ module ObjectStore
       end
     end
 
+    # Appends `data` to the upload stream, staging full `#block_size` blocks as
+    # they accumulate.
+    #
+    # Raises `IO::Error` if the upload is already closed, or re-raises any
+    # error encountered while staging blocks (aborting the upload first).
     def put_part(data : Bytes) : Nil
       raise IO::Error.new("AzureBlockBlobUpload for #{@path.inspect} is already closed") if @closed
       return if data.empty?
@@ -120,6 +169,12 @@ module ObjectStore
       raise ex
     end
 
+    # Flushes any remaining buffered bytes, waits for all in-flight block
+    # uploads to finish, and commits the ordered block list atomically via
+    # `Put Block List` (or writes an empty single blob if zero bytes were
+    # uploaded). Sets `#committed_meta` on success.
+    #
+    # Raises `IO::Error` if already closed, or aborts and re-raises on error.
     def complete : Nil
       raise IO::Error.new("AzureBlockBlobUpload for #{@path.inspect} is already closed") if @closed
       begin
@@ -160,6 +215,8 @@ module ObjectStore
       end
     end
 
+    # Cancels the upload, waits for any in-flight staging fibers to drain, and
+    # discards buffered state without committing the block list. Idempotent.
     def abort : Nil
       return if @aborted
       @aborted = true
@@ -277,11 +334,23 @@ module ObjectStore
   end
 
   # Streaming write-only `IO` for `AzureObjectStore#open_write` that performs a
-  # single BlockBlob PUT for small payloads and transparently spills to
+  # single BlockBlob `PUT` for small payloads and transparently spills to
   # `AzureBlockBlobUpload` once `single_put_threshold` is reached.
+  #
+  # ```
+  # store.open_write("exports/output.ndjson") do |io|
+  #   io.puts %({"id":1})
+  #   io.puts %({"id":2})
+  # end
+  # ```
   class AzureWriteIO < IO
+    # Total number of bytes written to this stream so far.
     getter bytes_written : Int64 = 0_i64
+
+    # Returns `true` once `#close` or `#abort` has completed.
     getter? closed : Bool = false
+
+    # Returns `true` if `#abort` was called (directly or after an error).
     getter? aborted : Bool = false
 
     @store : AzureObjectStore
@@ -293,6 +362,7 @@ module ObjectStore
     @buffer : IO::Memory
     @upload : AzureBlockBlobUpload? = nil
 
+    # Creates a new streaming write `IO` targeting `path` on `store`.
     def initialize(
       @store : AzureObjectStore,
       @path : String,
@@ -304,10 +374,14 @@ module ObjectStore
       @buffer = IO::Memory.new
     end
 
+    # Always raises `IO::Error` because `AzureWriteIO` is write-only.
     def read(slice : Bytes) : Int32
       raise IO::Error.new("AzureWriteIO is write-only")
     end
 
+    # Writes `slice` to the stream, buffering in memory until
+    # `single_put_threshold` is reached and then spilling transparently to an
+    # `AzureBlockBlobUpload`.
     def write(slice : Bytes) : Nil
       check_open
       return if slice.empty?
@@ -337,6 +411,9 @@ module ObjectStore
       raise ex
     end
 
+    # Finalizes the upload: commits the underlying `AzureBlockBlobUpload` if
+    # multipart mode was triggered, or executes a single BlockBlob `PUT` for
+    # buffered payloads below `single_put_threshold`. Idempotent.
     def close : Nil
       return if @closed
       begin
@@ -353,6 +430,8 @@ module ObjectStore
       end
     end
 
+    # Aborts the write stream and any in-progress `AzureBlockBlobUpload`,
+    # leaving the target blob untouched. Idempotent.
     def abort : Nil
       return if @aborted
       @aborted = true

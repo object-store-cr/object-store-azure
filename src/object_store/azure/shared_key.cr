@@ -19,6 +19,7 @@ struct HTTP::Headers
   end
 end
 
+# :nodoc:
 lib LibCrypto
   struct SHA256Ctx
     h : StaticArray(UInt32, 8)
@@ -38,7 +39,22 @@ module ObjectStore
   # Azure Storage REST API SharedKey (HMAC-SHA256) request signer implementing
   # the canonicalized headers and canonicalized resource specification for
   # `x-ms-version: 2023-11-03`.
+  #
+  # Supports zero-allocation stack formatting for common blob requests as well
+  # as pre-hashed `PreparedKey` contexts to avoid per-request Base64 decoding
+  # and HMAC ipad/opad initialization.
+  #
+  # ```
+  # req = HTTP::Request.new("GET", "/mycontainer/hello.txt")
+  # sig = ObjectStore::AzureSharedKey.sign(
+  #   req,
+  #   account: "myaccount",
+  #   account_key_base64: ENV["AZURE_STORAGE_KEY"],
+  # )
+  # req.headers["Authorization"] # => "SharedKey myaccount:#{sig}"
+  # ```
   module AzureSharedKey
+    # Azure Storage REST API version set on signed requests (`"2023-11-03"`).
     API_VERSION = "2023-11-03"
 
     private B64_CHARS       = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
@@ -46,13 +62,30 @@ module ObjectStore
     private STACK_BUF_SIZE  = 1024
 
     # Pre-hashed HMAC-SHA256 ipad/opad SHA-256 contexts for a storage account key.
-    # Immutable once constructed so it can be safely cached and shared across threads.
+    #
+    # Immutable once constructed so it can be safely cached and shared across
+    # fibers and threads with `AzureSharedKey.sign_with_prepared_key`.
+    #
+    # ```
+    # raw_key = Base64.decode(ENV["AZURE_STORAGE_KEY"])
+    # prepared = ObjectStore::AzureSharedKey::PreparedKey.new(raw_key)
+    # req = HTTP::Request.new("HEAD", "/mycontainer/hello.txt")
+    # ObjectStore::AzureSharedKey.sign_with_prepared_key(req, "myaccount", prepared)
+    # ```
     class PreparedKey
+      # Copy of the raw decoded HMAC key bytes.
       getter key : Bytes
+
+      # Original Base64-encoded account key string, if provided at construction.
       getter base64_key : String?
+
+      # :nodoc:
       getter ipad_ctx : LibCrypto::SHA256Ctx
+
+      # :nodoc:
       getter opad_ctx : LibCrypto::SHA256Ctx
 
+      # Pre-computes HMAC-SHA256 ipad and opad contexts from `raw_key`.
       def initialize(raw_key : Bytes, @base64_key : String? = nil)
         copy = Bytes.new(raw_key.size)
         raw_key.copy_to(copy)
@@ -87,12 +120,14 @@ module ObjectStore
         @opad_ctx = oc
       end
 
+      # Returns `true` if `raw_key` has identical bytes to `#key`.
       @[AlwaysInline]
       def matches_raw?(raw_key : Bytes) : Bool
         @key.size == raw_key.size &&
           (@key.empty? || LibC.memcmp(@key.to_unsafe, raw_key.to_unsafe, @key.size) == 0)
       end
 
+      # Returns `true` if `b64` matches `#base64_key`.
       @[AlwaysInline]
       def matches_base64?(b64 : String) : Bool
         if bk = @base64_key
@@ -108,6 +143,11 @@ module ObjectStore
     # Signs `request` in place with `x-ms-date`, `x-ms-version`, and
     # `Authorization: SharedKey <account>:<signature>` using a Base64-encoded
     # Azure Storage account key. Returns the computed Base64 signature.
+    #
+    # ```
+    # req = HTTP::Request.new("GET", "/container/blob.txt")
+    # sig = ObjectStore::AzureSharedKey.sign(req, "myaccount", account_key_b64)
+    # ```
     def self.sign(
       request : HTTP::Request,
       account : String,
@@ -119,6 +159,13 @@ module ObjectStore
     end
 
     # Signs `request` in place using an already-decoded raw HMAC key.
+    # Returns the computed Base64 signature.
+    #
+    # ```
+    # decoded = Base64.decode(account_key_b64)
+    # req = HTTP::Request.new("GET", "/container/blob.txt")
+    # sig = ObjectStore::AzureSharedKey.sign_with_decoded_key(req, "myaccount", decoded)
+    # ```
     def self.sign_with_decoded_key(
       request : HTTP::Request,
       account : String,
@@ -129,7 +176,13 @@ module ObjectStore
       sign_with_prepared_key(request, account, pk, now: now)
     end
 
-    # Computes the Base64-encoded HMAC-SHA256 signature for `string_to_sign`.
+    # Computes the Base64-encoded HMAC-SHA256 signature for an arbitrary
+    # canonical `string_to_sign` using `decoded_key`.
+    #
+    # ```
+    # sts = ObjectStore::AzureSharedKey.build_string_to_sign(req, "myaccount")
+    # sig = ObjectStore::AzureSharedKey.compute_signature(decoded_key, sts)
+    # ```
     def self.compute_signature(decoded_key : Bytes, string_to_sign : String) : String
       pk = prepare_raw_key(decoded_key)
       compute_signature_bytes(pk, string_to_sign.to_unsafe, string_to_sign.bytesize)
@@ -137,8 +190,22 @@ module ObjectStore
 
     # Directly computes the Azure SharedKey Base64 signature for a blob REST
     # request without requiring an allocated `HTTP::Request` or `HTTP::Headers`.
+    #
     # Produces the exact same canonical StringToSign and signature as
-    # `sign_with_decoded_key` for standard blob operations.
+    # `.sign_with_decoded_key` for standard blob operations.
+    #
+    # ```
+    # sig = ObjectStore::AzureSharedKey.sign_blob_request(
+    #   decoded_key: decoded_key,
+    #   account: "myaccount",
+    #   method: "PUT",
+    #   resource: "/mycontainer/data.bin",
+    #   date: Time::Format::HTTP_DATE.format(Time.utc),
+    #   content_length: 1024_i64,
+    #   content_type: "application/octet-stream",
+    #   blob_type: "BlockBlob",
+    # )
+    # ```
     def self.sign_blob_request(
       decoded_key : Bytes,
       account : String,
@@ -280,7 +347,18 @@ module ObjectStore
       pos
     end
 
-    # Builds the Azure Storage SharedKey canonical StringToSign for `request`.
+    # Builds the Azure Storage SharedKey canonical `StringToSign` for `request`
+    # and `account` without mutating `request`.
+    #
+    # Useful for debugging signature mismatches or inspecting the canonicalized
+    # headers and resource string.
+    #
+    # ```
+    # req = HTTP::Request.new("GET", "/mycontainer?restype=container&comp=list")
+    # req.headers["x-ms-date"] = "Sat, 19 Dec 2026 06:00:00 GMT"
+    # req.headers["x-ms-version"] = ObjectStore::AzureSharedKey::API_VERSION
+    # sts = ObjectStore::AzureSharedKey.build_string_to_sign(req, "myaccount")
+    # ```
     def self.build_string_to_sign(request : HTTP::Request, account : String) : String
       stack_buf = uninitialized StaticArray(UInt8, STACK_BUF_SIZE)
       written = format_string_to_sign_stack(request, account, stack_buf.to_unsafe, STACK_BUF_SIZE, ensure_ms_headers: false, now: Time.utc)
@@ -314,6 +392,10 @@ module ObjectStore
 
     # Signs `request` in place using a pre-computed `PreparedKey` (zero Base64
     # decoding and zero ipad/opad hashing per request).
+    #
+    # Populates `x-ms-date` and `x-ms-version` if not already set on `request`,
+    # sets `Authorization: SharedKey <account>:<signature>`, and returns the
+    # Base64 signature.
     def self.sign_with_prepared_key(
       request : HTTP::Request,
       account : String,

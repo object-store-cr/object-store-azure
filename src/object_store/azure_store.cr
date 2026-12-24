@@ -11,39 +11,87 @@ require "./azure/connection_pool"
 require "./azure/multipart"
 
 module ObjectStore
-  # Standalone, pure-Crystal Azure Blob Storage `ObjectStore` implementation with:
-  # - Pluggable authentication (`SharedKeyAzureCredentialsProvider`,
-  #   `SasAzureCredentialsProvider`, `BearerAzureCredentialsProvider`,
-  #   `ManagedIdentityAzureCredentialsProvider`, `AnonymousAzureCredentialsProvider`)
-  # - Streaming `RangeReadIO` for `open_read` / `open_read_io`
-  # - Range reads via `x-ms-range: bytes=start-end`
-  # - Atomic conditional reads (`get_opts` 304/412) and writes (`put_if_absent`,
-  #   `put_opts` with `If-None-Match: *` / `If-Match` mapping 409/412 to
-  #   `PreconditionFailedError`)
-  # - Paginated XML `list` and `list_with_delimiter` (`EnumerationResults`)
-  # - Server-side `copy` (`x-ms-copy-source`), `copy_if_not_exists`, and `rename`
-  # - Streaming Block Blob uploads (`comp=block` + `comp=blocklist` XML commit +
-  #   clean abort) via `put_multipart` and `open_write`
-  # - Pooled keep-alive `HTTP::Client` connections with timeouts & exponential
-  #   backoff + jitter retries on 408/429/5xx and transient network errors
+  # Standalone, pure-Crystal Azure Blob Storage / ADLS Gen2 `ObjectStore`
+  # implementation (also accessible via the `ObjectStore::Azure` alias).
+  #
+  # ### Capabilities
+  # - **Pluggable authentication** via `AzureCredentialsProvider`:
+  #   `SharedKeyAzureCredentialsProvider`, `SasAzureCredentialsProvider`,
+  #   `BearerAzureCredentialsProvider`, `ManagedIdentityAzureCredentialsProvider`,
+  #   and `AnonymousAzureCredentialsProvider`.
+  # - **Automatic credential resolution** in `#initialize`:
+  #   explicit `credentials_provider:` -> `account_key:` / `AZURE_STORAGE_KEY` /
+  #   `AZURE_STORAGE_ACCESS_KEY` -> `sas_token:` / `AZURE_STORAGE_SAS_TOKEN` ->
+  #   `bearer_token:` / `AZURE_STORAGE_TOKEN` -> Managed Identity IMDS.
+  # - **Streaming seekable reads** (`#open_read` / `#open_read_io` backed by
+  #   `RangeReadIO`) and byte-range reads (`#get_range` via `x-ms-range`).
+  # - **Conditional reads and atomic CAS writes** (`#get_opts`, `#put_if_absent`,
+  #   `#put_opts` with `PutMode::Create` / `PutMode.update(etag)`).
+  # - **Paginated XML listing** (`#list`, `#list_with_delimiter`), server-side
+  #   `#copy` / `#copy_if_not_exists`, `#rename`, and concurrent `#delete_many`.
+  # - **Block Blob multipart uploads** (`#put_multipart`, `#open_write`, and
+  #   automatic spillover above `#multipart_threshold`).
+  # - **Pooled keep-alive HTTP/1.1 transport** (`AzureConnectionPool`) with
+  #   timeouts, exponential backoff + jitter retries on HTTP 408/429/5xx and
+  #   network/TLS errors, and automatic 401 credential refresh.
+  #
+  # ```
+  # require "object-store-azure"
+  #
+  # store = ObjectStore::Azure.from_uri(
+  #   "abfss://analytics-lake@myaccount.dfs.core.windows.net/warehouse",
+  #   account_key: ENV["AZURE_STORAGE_KEY"],
+  # )
+  # store.put("demo/hello.txt", "hello azure".to_slice)
+  # puts String.new(store.get("demo/hello.txt"))
+  # store.close
+  # ```
   class AzureObjectStore
     include ObjectStore
 
-    DEFAULT_CONNECT_TIMEOUT        = 10.seconds
-    DEFAULT_READ_TIMEOUT           = 60.seconds
-    DEFAULT_WRITE_TIMEOUT          = 60.seconds
-    DEFAULT_IDLE_TIMEOUT           = 55.seconds
-    DEFAULT_MAX_POOL_SIZE          =         32
-    DEFAULT_MAX_ACTIVE_CONNECTIONS =         64
-    DEFAULT_MAX_RETRIES            =          4
-    DEFAULT_BASE_BACKOFF_MS        =        100
-    DEFAULT_MAX_BACKOFF_MS         = 30_000_i64
-    DEFAULT_MULTIPART_THRESHOLD    = 16_i64 * 1024 * 1024 # 16 MiB
-    DEFAULT_MULTIPART_BLOCK_SIZE   = 8_i64 * 1024 * 1024  # 8 MiB
-    DEFAULT_MULTIPART_CONCURRENCY  =  4
-    DEFAULT_DELETE_CONCURRENCY     = 16
-    DEFAULT_COPY_POLL_TIMEOUT      = 5.minutes
+    # Default TCP/TLS connection timeout (`10.seconds`).
+    DEFAULT_CONNECT_TIMEOUT = 10.seconds
 
+    # Default socket read timeout per HTTP request (`60.seconds`).
+    DEFAULT_READ_TIMEOUT = 60.seconds
+
+    # Default socket write timeout per HTTP request (`60.seconds`).
+    DEFAULT_WRITE_TIMEOUT = 60.seconds
+
+    # Default idle keep-alive connection eviction timeout (`55.seconds`).
+    DEFAULT_IDLE_TIMEOUT = 55.seconds
+
+    # Default maximum idle connections retained in `#connection_pool` (`32`).
+    DEFAULT_MAX_POOL_SIZE = 32
+
+    # Default maximum concurrent in-flight HTTP connections (`64`).
+    DEFAULT_MAX_ACTIVE_CONNECTIONS = 64
+
+    # Default maximum retry attempts for transient HTTP/network errors (`4`).
+    DEFAULT_MAX_RETRIES = 4
+
+    # Default initial exponential backoff delay in milliseconds (`100`).
+    DEFAULT_BASE_BACKOFF_MS = 100
+
+    # Maximum retry/Retry-After backoff cap in milliseconds (`30_000`).
+    DEFAULT_MAX_BACKOFF_MS = 30_000_i64
+
+    # Default payload threshold (`16 MiB`) at which uploads switch to staged Block Blob multipart.
+    DEFAULT_MULTIPART_THRESHOLD = 16_i64 * 1024 * 1024 # 16 MiB
+
+    # Default block size (`8 MiB`) for staged Block Blob uploads.
+    DEFAULT_MULTIPART_BLOCK_SIZE = 8_i64 * 1024 * 1024 # 8 MiB
+
+    # Default concurrent `Put Block` staging fibers per multipart upload (`4`).
+    DEFAULT_MULTIPART_CONCURRENCY = 4
+
+    # Default concurrent worker fibers used by `#delete_many` (`16`).
+    DEFAULT_DELETE_CONCURRENCY = 16
+
+    # Maximum duration to poll an asynchronous server-side copy (`5.minutes`).
+    DEFAULT_COPY_POLL_TIMEOUT = 5.minutes
+
+    # :nodoc:
     HEX_DIGITS = "0123456789ABCDEF"
 
     private UNRESERVED_OR_SLASH_TABLE = begin
@@ -61,10 +109,16 @@ module ObjectStore
 
     # Parsed page from an Azure Blob `EnumerationResults` XML response.
     struct ListPage
+      # Blob metadata entries returned on this page (paths stripped of store prefix).
       getter objects : Array(ObjectMeta)
+
+      # Common directory prefixes (`<BlobPrefix><Name>`) returned when listing with a delimiter.
       getter prefixes : Array(String)
+
+      # Continuation marker for the next page, or `nil` when no further pages remain.
       getter next_marker : String?
 
+      # Creates a parsed `ListPage`.
       def initialize(
         @objects : Array(ObjectMeta),
         @prefixes : Array(String),
@@ -73,19 +127,46 @@ module ObjectStore
       end
     end
 
+    # Azure Storage account name.
     getter account : String
+
+    # Target Azure Blob container name.
     getter container : String
+
+    # Normalized key prefix applied to all operations (empty string when unscoped).
     getter prefix : String
+
+    # Resolved base endpoint URL (for example `"https://myaccount.blob.core.windows.net"`).
     getter endpoint : String
+
+    # Active credential provider used to authenticate outgoing requests.
     getter credentials_provider : AzureCredentialsProvider
+
+    # Underlying keep-alive HTTP connection pool.
     getter connection_pool : AzureConnectionPool
+
+    # Maximum retry attempts on transient HTTP statuses and transport errors.
     getter max_retries : Int32
+
+    # Base exponential backoff delay in milliseconds.
     getter base_backoff_ms : Int32
+
+    # Payload size threshold in bytes at which writes switch to Block Blob multipart.
     getter multipart_threshold : Int64
+
+    # Block size in bytes for staged Block Blob uploads.
     getter multipart_block_size : Int64
+
+    # Maximum concurrent `Put Block` fibers per multipart upload.
     getter multipart_concurrency : Int32
+
+    # Returns `true` when requests use HTTPS/TLS.
     getter? use_tls : Bool
+
+    # Read-ahead chunk size in bytes used by `#open_read` / `#open_read_io`.
     getter range_chunk_size : Int32
+
+    # Maximum cached chunks per `RangeReadIO` reader opened by `#open_read` / `#open_read_io`.
     getter range_max_cached_chunks : Int32
 
     @base_uri : URI
@@ -94,8 +175,28 @@ module ObjectStore
     @container_resource : String
     @prefix_with_slash : String
 
-    # Parses `az://container[/prefix]` or
-    # `abfs[s]://container@account[.dfs.core.windows.net][/prefix]` URIs.
+    # Constructs an `AzureObjectStore` from an Azure Blob or ADLS Gen2 URI.
+    #
+    # Supported URI schemes:
+    # - `az://container[/prefix]` — uses `account:` or `ENV["AZURE_STORAGE_ACCOUNT"]`.
+    # - `azure://container[/prefix]` — uses `account:` or `ENV["AZURE_STORAGE_ACCOUNT"]`.
+    # - `abfs://container@account[.dfs.core.windows.net][/prefix]` — infers `account`
+    #   from the host's first DNS label (or falls back to `abfs://container[/prefix]`
+    #   with `account:` / `ENV["AZURE_STORAGE_ACCOUNT"]`).
+    # - `abfss://container@account[.dfs.core.windows.net][/prefix]` — same as `abfs://`.
+    #
+    # All optional keyword arguments are forwarded to `#initialize`.
+    # Raises `ArgumentError` for unsupported schemes or missing container/account.
+    #
+    # ```
+    # store = ObjectStore::AzureObjectStore.from_uri(
+    #   "abfss://lake@myaccount.dfs.core.windows.net/bronze/events",
+    #   account_key: ENV["AZURE_STORAGE_KEY"],
+    # )
+    #
+    # # With AZURE_STORAGE_ACCOUNT and AZURE_STORAGE_KEY set in ENV:
+    # az_store = ObjectStore::Azure.from_uri("az://lake/bronze")
+    # ```
     def self.from_uri(
       uri : String,
       account : String? = nil,
@@ -182,6 +283,14 @@ module ObjectStore
     end
 
     # RFC 3986 path encoding preserving `/` separators for Azure blob names.
+    #
+    # Unreserved characters (`A-Z`, `a-z`, `0-9`, `-`, `_`, `.`, `~`) and `/`
+    # are left untouched; all other bytes are uppercase percent-encoded.
+    #
+    # ```
+    # ObjectStore::AzureObjectStore.encode_blob_path("dir/my file+1.parquet")
+    # # => "dir/my%20file%2B1.parquet"
+    # ```
     def self.encode_blob_path(path : String) : String
       len = path.bytesize
       return path if len == 0
@@ -218,7 +327,16 @@ module ObjectStore
       end
     end
 
-    # Parses an Azure Blob Storage XML `EnumerationResults` response into `ListPage`.
+    # Parses an Azure Blob Storage XML `EnumerationResults` response into a `ListPage`.
+    #
+    # When `strip_prefix` is non-empty, matching leading prefixes are stripped
+    # from returned blob and `BlobPrefix` names.
+    #
+    # ```
+    # page = ObjectStore::AzureObjectStore.parse_list_xml(xml_body, strip_prefix: "warehouse/")
+    # page.objects.map(&.path)
+    # page.next_marker
+    # ```
     def self.parse_list_xml(xml_body : String, strip_prefix : String = "") : ListPage
       scanner = ListXmlScanner.new(xml_body)
       scanner.parse_list_page(strip_prefix: strip_prefix)
@@ -1048,6 +1166,7 @@ module ObjectStore
       end
     end
 
+    # :nodoc:
     protected def self.strip_store_prefix(key : String, prefix_with_slash : String) : String
       if !prefix_with_slash.empty? && key.starts_with?(prefix_with_slash)
         key[prefix_with_slash.size..]
@@ -1056,11 +1175,13 @@ module ObjectStore
       end
     end
 
+    # :nodoc:
     protected def self.parse_http_time_quietly(str : String) : Time?
       return nil if str.empty?
       parse_http_time_bytes(str.to_unsafe, str.bytesize)
     end
 
+    # :nodoc:
     # Fast inline 29-byte RFC 1123 / IMF-fixdate parser (`Sat, 19 Dec 2026 06:00:00 GMT`).
     # Validates all 29 bytes (including ASCII weekday letters) so callers can
     # safely cache hits without scanning for `<` or `&`.
@@ -1142,6 +1263,7 @@ module ObjectStore
       nil
     end
 
+    # :nodoc:
     # Fast inline RFC 1123 / IMF-fixdate parser (`Sat, 19 Dec 2026 06:00:00 GMT`).
     # Falls back to `HTTP.parse_time` and `Time.parse_rfc3339` for non-standard dates.
     protected def self.parse_http_time_bytes(ptr : UInt8*, len : Int32) : Time?
@@ -1161,6 +1283,34 @@ module ObjectStore
       end
     end
 
+    # Creates a new `AzureObjectStore` targeting `container` in `account`.
+    #
+    # ### Credential Resolution Order
+    # 1. Explicit `credentials_provider`
+    # 2. `account_key` -> `ENV["AZURE_STORAGE_KEY"]` -> `ENV["AZURE_STORAGE_ACCESS_KEY"]` (`SharedKeyAzureCredentialsProvider`)
+    # 3. `sas_token` -> `ENV["AZURE_STORAGE_SAS_TOKEN"]` (`SasAzureCredentialsProvider`)
+    # 4. `bearer_token` -> `ENV["AZURE_STORAGE_TOKEN"]` (`BearerAzureCredentialsProvider`)
+    # 5. Fallback: `ManagedIdentityAzureCredentialsProvider` (Azure IMDS)
+    #
+    # ### Endpoint & TLS
+    # Defaults to `https://<account>.blob.core.windows.net`. Pass `endpoint:`
+    # for sovereign clouds, private proxies, or local Azurite
+    # (`http://127.0.0.1:10000/devstoreaccount1`). Pass `use_tls:` to force
+    # HTTPS/HTTP, `tls_context:` for a custom `OpenSSL::SSL::Context::Client`,
+    # or `ca_certificates_path:` pointing to a CA file or CA directory.
+    #
+    # Raises `ArgumentError` if `account` or `container` is empty, or if retry
+    # or multipart limits are invalid.
+    #
+    # ```
+    # store = ObjectStore::AzureObjectStore.new(
+    #   account: "myaccount",
+    #   container: "analytics",
+    #   prefix: "warehouse",
+    #   account_key: ENV["AZURE_STORAGE_KEY"],
+    #   max_retries: 5,
+    # )
+    # ```
     def initialize(
       @account : String,
       @container : String,
@@ -1249,11 +1399,21 @@ module ObjectStore
       )
     end
 
+    # Closes the underlying `AzureConnectionPool` and all idle keep-alive sockets.
     def close : Nil
       @connection_pool.close
     end
 
-    # Streaming seekable `IO` backed by `RangeReadIO`.
+    # Yields a seekable read-only `RangeReadIO` for `path` and ensures it is
+    # closed when the block exits.
+    #
+    # ```
+    # store.open_read("data/table.parquet") do |io|
+    #   io.seek(-8, IO::Seek::End)
+    #   magic = Bytes.new(8)
+    #   io.read_fully(magic)
+    # end
+    # ```
     def open_read(path : String, &)
       io = open_read_io(path)
       begin
@@ -1263,6 +1423,9 @@ module ObjectStore
       end
     end
 
+    # Returns a seekable read-only `RangeReadIO` backed by `#head_size` and
+    # `#get_range`, configured with `#range_chunk_size` and
+    # `#range_max_cached_chunks`. The caller is responsible for closing the `IO`.
     def open_read_io(path : String) : IO
       RangeReadIO.new(
         self,
@@ -1272,7 +1435,20 @@ module ObjectStore
       )
     end
 
-    # Starts a streaming Block Blob multipart upload implementing `MultipartUpload`.
+    # Starts a streaming Block Blob multipart upload (`AzureBlockBlobUpload`)
+    # implementing `ObjectStore::MultipartUpload`.
+    #
+    # ```
+    # upload = store.put_multipart("exports/archive.bin")
+    # begin
+    #   upload.put_part(chunk1)
+    #   upload.put_part(chunk2)
+    #   upload.complete
+    # rescue ex
+    #   upload.abort
+    #   raise ex
+    # end
+    # ```
     def put_multipart(path : String) : MultipartUpload
       AzureBlockBlobUpload.new(
         store: self,
@@ -1282,8 +1458,19 @@ module ObjectStore
       )
     end
 
-    # Streaming write that performs a single BlockBlob PUT for small payloads and
-    # seamlessly spills to Block Blob staging + commit once `@multipart_threshold` is reached.
+    # Yields a write-only `AzureWriteIO` for streaming uploads to `path`.
+    #
+    # Performs a single BlockBlob `PUT` when total written bytes stay below
+    # `#multipart_threshold` and transparently spills to staged Block Blob
+    # multipart upload once `#multipart_threshold` is reached. Automatically
+    # closes on normal return or aborts if the block raises.
+    #
+    # ```
+    # store.open_write("exports/report.csv") do |io|
+    #   io.puts "id,name"
+    #   io.puts "1,alice"
+    # end
+    # ```
     def open_write(path : String, &) : Nil
       writer = AzureWriteIO.new(
         store: self,
@@ -1304,6 +1491,10 @@ module ObjectStore
       end
     end
 
+    # Downloads the complete contents of the blob at `path`.
+    #
+    # Raises `ObjectStore::NotFoundError` on HTTP 404 or `ObjectStore::Error`
+    # on other failures.
     def get(path : String) : Bytes
       resource = blob_resource(path)
       execute_signed("GET", resource) do |resp|
@@ -1318,6 +1509,7 @@ module ObjectStore
       end
     end
 
+    # Downloads the blob at `path`, returning `nil` if it does not exist (HTTP 404).
     def get_if_exists(path : String) : Bytes?
       resource = blob_resource(path)
       execute_signed("GET", resource) do |resp|
@@ -1333,6 +1525,17 @@ module ObjectStore
       end
     end
 
+    # Downloads the blob at `path` with conditional HTTP preconditions from `options`.
+    #
+    # Sends `If-Match` and/or `If-None-Match` headers. Raises:
+    # - `ObjectStore::NotModifiedError` on HTTP 304 (`If-None-Match` matched)
+    # - `ObjectStore::PreconditionFailedError` on HTTP 412 (`If-Match` failed)
+    # - `ObjectStore::NotFoundError` on HTTP 404
+    #
+    # ```
+    # opts = ObjectStore::GetOptions.new(if_none_match: cached_etag)
+    # data = store.get_opts("config/app.json", opts)
+    # ```
     def get_opts(path : String, options : GetOptions) : Bytes
       resource = blob_resource(path)
       headers = HTTP::Headers.new
@@ -1363,6 +1566,15 @@ module ObjectStore
       end
     end
 
+    # Reads up to `length` bytes starting at `offset` using `x-ms-range: bytes=start-end`.
+    #
+    # Returns `Bytes.empty` if `length <= 0` or if Azure responds with HTTP 416
+    # (range not satisfiable). Negative `offset` values are clamped to `0`.
+    # Raises `ObjectStore::NotFoundError` on HTTP 404.
+    #
+    # ```
+    # header = store.get_range("data/file.bin", offset: 0_i64, length: 64_i64)
+    # ```
     def get_range(path : String, offset : Int64, length : Int64) : Bytes
       return Bytes.empty if length <= 0_i64
       start = offset < 0_i64 ? 0_i64 : offset
@@ -1399,6 +1611,10 @@ module ObjectStore
       end
     end
 
+    # Fetches metadata (`ObjectMeta`) for `path` via `HEAD`, parsing
+    # `Content-Length`, `Last-Modified`, `ETag`, and `x-ms-version-id`.
+    #
+    # Raises `ObjectStore::NotFoundError` on HTTP 404.
     def head(path : String) : ObjectMeta
       resource = blob_resource(path)
       execute_signed("HEAD", resource) do |resp|
@@ -1423,10 +1639,12 @@ module ObjectStore
       end
     end
 
+    # Returns the byte length of the blob at `path` via `#head`.
     def head_size(path : String) : Int64
       head(path).size
     end
 
+    # Returns `true` if a blob exists at `path`, or `false` on HTTP 404.
     def exists?(path : String) : Bool
       resource = blob_resource(path)
       execute_signed("HEAD", resource) do |resp|
@@ -1440,6 +1658,11 @@ module ObjectStore
       end
     end
 
+    # Writes `data` to `path`, overwriting any existing blob.
+    #
+    # Uses a single BlockBlob `PUT` for payloads smaller than
+    # `#multipart_threshold` (or empty payloads) and automatically switches to
+    # staged Block Blob upload (`AzureBlockBlobUpload`) for larger payloads.
     def put(path : String, data : Bytes) : Nil
       if data.size.to_i64 >= @multipart_threshold && data.size > 0
         put_via_block_blob(path, data)
@@ -1448,6 +1671,10 @@ module ObjectStore
       end
     end
 
+    # Atomically creates `path` with `data` only if it does not already exist
+    # (`If-None-Match: *`).
+    #
+    # Returns `true` if the blob was created, or `false` if it already existed.
     def put_if_absent(path : String, data : Bytes) : Bool
       if data.size.to_i64 >= @multipart_threshold && data.size > 0
         begin
@@ -1466,6 +1693,18 @@ module ObjectStore
       end
     end
 
+    # Writes `data` to `path` with the specified `PutMode` and returns the
+    # resulting `ObjectMeta` (including server `ETag`, `Last-Modified`, and
+    # optional `x-ms-version-id`).
+    #
+    # - `PutMode::Overwrite` — unconditional write.
+    # - `PutMode::Create` — sends `If-None-Match: *`; raises `PreconditionFailedError` if the blob exists.
+    # - `PutMode.update(etag)` — sends `If-Match: <etag>`; raises `PreconditionFailedError` on ETag mismatch or missing blob.
+    #
+    # ```
+    # meta = store.put_opts("state.json", %({"v":1}).to_slice, mode: ObjectStore::PutMode::Create)
+    # store.put_opts("state.json", %({"v":2}).to_slice, mode: ObjectStore::PutMode.update(meta.e_tag.not_nil!))
+    # ```
     def put_opts(path : String, data : Bytes, mode : PutMode = PutMode::Overwrite) : ObjectMeta
       if_none_match : String? = nil
       if_match : String? = nil
@@ -1488,6 +1727,11 @@ module ObjectStore
       end
     end
 
+    # Lists all blob keys under `prefix` (relative to `#prefix`), automatically
+    # following Azure `NextMarker` pagination and returning keys in sorted order.
+    #
+    # When `max_results` is given, it is passed as Azure's `maxresults` page-size
+    # parameter per request (must be positive; raises `ArgumentError` if `<= 0`).
     def list(prefix : String = "", max_results : Int32? = nil) : Array(String)
       if mr = max_results
         raise ArgumentError.new("max_results must be positive") if mr <= 0
@@ -1531,6 +1775,9 @@ module ObjectStore
       keys.sort!
     end
 
+    # Lists blobs and virtual directory prefixes under `prefix` using `/` as the
+    # delimiter (`delimiter=%2F`), paginating through all markers and returning
+    # sorted `objects` and sorted deduplicated `common_prefixes` in a `ListResult`.
     def list_with_delimiter(prefix : String = "") : ListResult
       full_prefix = full_list_prefix(prefix)
       objects = [] of ObjectMeta
@@ -1571,6 +1818,8 @@ module ObjectStore
       ListResult.new(objects: objects, common_prefixes: common_prefixes.to_a.sort!)
     end
 
+    # Deletes the blob at `path`. Succeeds idempotently if the blob does not
+    # exist (HTTP 404).
     def delete(path : String) : Nil
       resource = blob_resource(path)
       execute_signed("DELETE", resource) do |resp|
@@ -1583,6 +1832,10 @@ module ObjectStore
       end
     end
 
+    # Deletes all blobs in `paths` concurrently using up to
+    # `DEFAULT_DELETE_CONCURRENCY` (`16`) worker fibers, returning `paths.size`.
+    #
+    # Cancels remaining work and re-raises the first error if any deletion fails.
     def delete_many(paths : Array(String)) : Int32
       return 0 if paths.empty?
       if paths.size == 1
@@ -1621,14 +1874,25 @@ module ObjectStore
     end
 
     # Server-side Azure Blob copy via `PUT /{container}/{to}` with `x-ms-copy-source`.
+    #
+    # If Azure initiates an asynchronous copy (`x-ms-copy-status: pending`),
+    # polls `HEAD` with exponential backoff until `success` (up to
+    # `DEFAULT_COPY_POLL_TIMEOUT`). Raises `ObjectStore::NotFoundError` if
+    # `from` does not exist.
     def copy(from : String, to : String) : Nil
       copy_blob(from, to, if_none_match: nil)
     end
 
+    # Server-side Azure Blob copy that fails with `ObjectStore::PreconditionFailedError`
+    # if a blob already exists at `to` (`If-None-Match: *`).
     def copy_if_not_exists(from : String, to : String) : Nil
       copy_blob(from, to, if_none_match: "*")
     end
 
+    # Moves `from` to `to` via server-side `#copy` followed by `#delete`.
+    #
+    # If `from == to`, verifies the source blob exists via `#head_size` and
+    # returns without modifying it.
     def rename(from : String, to : String) : Nil
       if from == to
         head_size(from)
@@ -1640,6 +1904,7 @@ module ObjectStore
 
     # --- Protected Block Blob primitives (used by `AzureBlockBlobUpload` & `AzureWriteIO`) ---
 
+    # :nodoc:
     protected def put_single_blob(
       path : String,
       data : Bytes,
@@ -1657,6 +1922,7 @@ module ObjectStore
       nil
     end
 
+    # :nodoc:
     protected def put_single_blob_meta(
       path : String,
       data : Bytes,
@@ -1694,6 +1960,7 @@ module ObjectStore
       end
     end
 
+    # :nodoc:
     protected def stage_block(path : String, block_id : String, data : Bytes) : Nil
       encoded_id = URI.encode_www_form(block_id, space_to_plus: false)
       resource = "#{blob_resource(path)}?comp=block&blockid=#{encoded_id}"
@@ -1708,6 +1975,7 @@ module ObjectStore
       end
     end
 
+    # :nodoc:
     protected def commit_block_list(
       path : String,
       block_ids : Array(String),
@@ -1999,5 +2267,10 @@ module ObjectStore
     end
   end
 
+  # Convenience alias for `AzureObjectStore`.
+  #
+  # ```
+  # store = ObjectStore::Azure.from_uri("az://my-container/prefix")
+  # ```
   alias Azure = AzureObjectStore
 end
