@@ -16,4 +16,4 @@ license: MIT
 dependencies:
   object-store:
     github: object-store-cr/object-store
-    branch: main
+    version: ~> 1.0.0

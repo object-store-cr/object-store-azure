@@ -31,7 +31,7 @@ Add this to your application's `shard.yml`:
 dependencies:
   object-store-azure:
     github: object-store-cr/object-store-azure
-    branch: main
+    version: ~> 1.0.0
 ```
 
 **Requirements:**
